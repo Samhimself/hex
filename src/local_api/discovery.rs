@@ -72,13 +72,14 @@ pub fn call_control(
     request: &crate::control::ControlRequest,
 ) -> Result<crate::control::ControlResponse> {
     let body = serde_json::to_vec(request)?;
-    // The app answers within the command's deadline or the server replies 504.
-    let (status, body) = post_json(
-        "/control",
-        &body,
-        request.command.deadline() + Duration::from_secs(5),
-        1024 * 1024,
-    )?;
+    // A command with a deadline answers through the app's control timeout or
+    // its transport. `dictation stop --print` has none: a remote request may
+    // take as long as its provider needs.
+    let read_timeout = request
+        .command
+        .deadline()
+        .map(|deadline| deadline + Duration::from_secs(5));
+    let (status, body) = post("/control", &body, read_timeout, 1024 * 1024)?;
     if status != 200 {
         let code = error_code(status, &body);
         bail!(match code.as_str() {
@@ -99,46 +100,38 @@ pub fn call_control(
 /// The running app's process id, if its local API is live.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn running_pid() -> Option<u32> {
-    live_discovery().ok().map(|document| document.pid)
-}
-
-pub(super) fn live_discovery() -> Result<DiscoveryDocument> {
-    let path = crate::app_paths::local_api_discovery_file()?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!("Hex is not running")
-        }
-        Err(error) => {
-            return Err(error).wrap_err_with(|| format!("could not read {}", path.display()));
-        }
-    };
-    let document: DiscoveryDocument =
-        serde_json::from_slice(&bytes).wrap_err("Hex's local API discovery file is invalid")?;
-    if !valid_discovery(&document) || !discovery_is_live(&document) {
-        bail!("Hex is not running");
+    match read_discovery() {
+        Ok(found) => found.pid(),
+        Err(_) => None,
     }
-    Ok(document)
 }
 
+#[cfg(any(debug_assertions, target_os = "macos"))]
 pub(super) fn post_json(
     path: &str,
     body: &[u8],
     read_timeout: Duration,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>)> {
-    post(path, "application/json", body, read_timeout, max_response)
+    post(path, body, Some(read_timeout), max_response)
 }
 
 fn post(
     path: &str,
-    content_type: &str,
     body: &[u8],
-    read_timeout: Duration,
+    read_timeout: Option<Duration>,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>)> {
-    let document = live_discovery()?;
-    Endpoint::of(&document).post(path, content_type, body, read_timeout, max_response)
+    let endpoint = control_endpoint(read_discovery()?)?;
+    send(
+        endpoint.address,
+        &endpoint.token,
+        path,
+        "application/json",
+        body,
+        read_timeout,
+        max_response,
+    )
 }
 
 /// Where one local API answers, and the token it takes: the running Hex's,
@@ -163,36 +156,113 @@ pub(crate) enum Discovered {
 /// token) or a discovery file that can't be read is an error, so a client
 /// never starts a second service beside a Hex that is running.
 pub(crate) fn discover() -> Result<Discovered> {
-    let path = crate::app_paths::local_api_discovery_file()?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Discovered::Absent);
+    select_endpoint(read_discovery()?)
+}
+
+/// One classification for control requests, process identity, embedded
+/// selection and start. A live incompatible app still owns its process.
+#[derive(Debug, Eq, PartialEq)]
+enum Discovery {
+    Absent,
+    Compatible {
+        pid: u32,
+        endpoint: Endpoint,
+    },
+    Incompatible {
+        pid: u32,
+        reason: CompatibilityError,
+    },
+}
+
+impl Discovery {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Absent => None,
+            Self::Compatible { pid, .. } | Self::Incompatible { pid, .. } => Some(*pid),
         }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum CompatibilityError {
+    Version(String),
+    Token,
+}
+
+impl std::fmt::Display for CompatibilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version(version) => write!(
+                f,
+                "the running Hex speaks local API version {version}, not {API_VERSION}; update Hex or quit it"
+            ),
+            Self::Token => {
+                f.write_str("the running Hex's local API token is malformed; restart Hex")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CompatibilityError {}
+
+fn read_discovery() -> Result<Discovery> {
+    discover_at(
+        &crate::app_paths::local_api_discovery_file()?,
+        discovery_is_live,
+    )
+}
+
+fn discover_at(path: &Path, live: impl FnOnce(&DiscoveryDocument) -> bool) -> Result<Discovery> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Discovery::Absent),
         Err(error) => {
             return Err(error).wrap_err_with(|| format!("couldn't read {}", path.display()));
         }
     };
     let document: DiscoveryDocument =
         serde_json::from_slice(&bytes).wrap_err("Hex's local API discovery file is invalid")?;
-    classify(&document, discovery_is_live(&document))
+    Ok(classify(&document, live(&document)))
 }
 
-fn classify(document: &DiscoveryDocument, live: bool) -> Result<Discovered> {
+fn classify(document: &DiscoveryDocument, live: bool) -> Discovery {
     if !live {
-        return Ok(Discovered::Absent);
+        return Discovery::Absent;
     }
-    if document.api_version != API_VERSION {
-        bail!(
-            "the running Hex speaks local API version {}, not {API_VERSION}; \
-             update Hex or quit it",
-            document.api_version
-        );
+    let reason = if document.api_version != API_VERSION {
+        Some(CompatibilityError::Version(document.api_version.clone()))
+    } else if !valid_token(&document.token) {
+        Some(CompatibilityError::Token)
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Discovery::Incompatible {
+            pid: document.pid,
+            reason,
+        },
+        None => Discovery::Compatible {
+            pid: document.pid,
+            endpoint: Endpoint::of(document),
+        },
     }
-    if !valid_token(&document.token) {
-        bail!("the running Hex's local API token is malformed; restart Hex");
+}
+
+// Keep the embedded client's two-outcome interface: incompatibility is an
+// error, never permission to spawn a service.
+fn select_endpoint(discovery: Discovery) -> Result<Discovered> {
+    match discovery {
+        Discovery::Absent => Ok(Discovered::Absent),
+        Discovery::Compatible { endpoint, .. } => Ok(Discovered::Live(endpoint)),
+        Discovery::Incompatible { reason, .. } => Err(reason.into()),
     }
-    Ok(Discovered::Live(Endpoint::of(document)))
+}
+
+fn control_endpoint(discovery: Discovery) -> Result<Endpoint> {
+    match select_endpoint(discovery)? {
+        Discovered::Live(endpoint) => Ok(endpoint),
+        Discovered::Absent => bail!("Hex is not running"),
+    }
 }
 
 /// The ready line `hex service --embedded` prints on stdout.
@@ -263,7 +333,7 @@ impl Endpoint {
             path,
             content_type,
             body,
-            read_timeout,
+            Some(read_timeout),
             max_response,
         )
     }
@@ -350,12 +420,12 @@ fn send(
     path: &str,
     content_type: &str,
     body: &[u8],
-    read_timeout: Duration,
+    read_timeout: Option<Duration>,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>)> {
     let mut stream = TcpStream::connect_timeout(&address, CONNECTION_TIMEOUT)
         .wrap_err("could not connect to Hex's local API")?;
-    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_read_timeout(read_timeout)?;
     stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
     write!(
         stream,
@@ -409,11 +479,22 @@ pub(super) fn generate_token() -> Result<String> {
     Ok(token)
 }
 
-pub(super) fn prepare_discovery_path(path: &Path) -> Result<()> {
+/// Makes sure no other local API publishes at `path` before this one does.
+///
+/// `holds_instance_lock` is whether the caller holds the local API's
+/// instance lock, which sits beside the discovery file. While it is held no
+/// other Hex can publish here, so a file found there is one a Hex that
+/// stopped uncleanly left behind and is simply replaced. It is not probed:
+/// after a reboot its pid and port can both belong to unrelated programs,
+/// and the probe then read as a running Hex and stopped every launch (#2887).
+pub(super) fn prepare_discovery_path(path: &Path, holds_instance_lock: bool) -> Result<()> {
     let Some(parent) = path.parent() else {
         bail!("local API discovery path has no parent");
     };
     fs::create_dir_all(parent)?;
+    if holds_instance_lock {
+        return Ok(());
+    }
     let existing = match fs::read(path) {
         Ok(data) => serde_json::from_slice::<DiscoveryDocument>(&data).ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -468,17 +549,30 @@ pub(super) fn write_discovery(path: &Path, document: &DiscoveryDocument) -> Resu
     // ACL (the user, SYSTEM and Administrators).
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temporary)?;
-    let mut data = serde_json::to_vec(document)?;
-    data.push(b'\n');
-    file.write_all(&data)?;
-    file.sync_all()?;
+    let written = (|| -> Result<()> {
+        let mut file = options.open(&temporary)?;
+        let mut data = serde_json::to_vec(document)?;
+        data.push(b'\n');
+        file.write_all(&data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     #[cfg(unix)]
-    fs::set_permissions(
+    if let Err(error) = fs::set_permissions(
         &temporary,
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )?;
-    fs::rename(&temporary, path)?;
+    ) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    if let Err(error) = crate::durable::rename_atomic(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
     crate::durable::sync_directory(parent)?;
     Ok(())
 }
@@ -511,6 +605,111 @@ pub(super) fn process_is_alive(pid: u32) -> bool {
     }
 }
 
+/// A running Hex that `hex restart` waits on before it starts the successor.
+///
+/// The local API removes its discovery file at the start of its shutdown and
+/// the process lives on after that. What that process holds goes at different
+/// points: on Windows the file goes first, then the tray, and the instance
+/// event last, at process exit; on Linux the service lock is released before
+/// the file, when the host's server drops. Waiting for the process covers
+/// both, which is why the local API isn't the signal.
+///
+/// On Windows the handle is opened while that Hex still runs, so the wait can
+/// only be about that process: looking the pid up again after the wait could
+/// find whatever reused it (the updater's lesson, #513).
+#[cfg(not(target_os = "macos"))]
+pub struct ExitWatch {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    pid: u32,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl ExitWatch {
+    /// Watches `pid`, which must still be running: `None` once it has ended,
+    /// or when its process can't be opened for waiting.
+    fn new(pid: u32) -> Option<Self> {
+        // 0 is not a process: on Unix `kill(0, …)` means this process's group.
+        if pid == 0 {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+            // SAFETY: opens a handle to `pid`; it is null-checked here and
+            // closed once by `Drop`.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            (!handle.is_null()).then_some(Self { handle })
+        }
+        #[cfg(unix)]
+        {
+            process_is_alive(pid).then_some(Self { pid })
+        }
+    }
+
+    /// Waits up to `timeout` for the watched process to exit, reporting
+    /// whether it has. One that ended before the wait began counts as exited.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // Waits are tick-quantized and can report a timeout a little early,
+            // so loop on the clock rather than trusting one call, and ask once
+            // more with no timeout when the clock says the time is up.
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                // INFINITE (u32::MAX) would never time out.
+                let millis = if remaining.is_zero() {
+                    0
+                } else {
+                    remaining.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32
+                };
+                // SAFETY: `self.handle` is the handle `new` opened and `Drop`
+                // closes; the timeout is a plain millisecond count.
+                match unsafe { WaitForSingleObject(self.handle, millis) } {
+                    WAIT_OBJECT_0 => return true,
+                    WAIT_FAILED => return false,
+                    _ if remaining.is_zero() => return false,
+                    _ => {}
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let started = std::time::Instant::now();
+            loop {
+                if !process_is_alive(self.pid) {
+                    return true;
+                }
+                if started.elapsed() >= timeout {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ExitWatch {
+    fn drop(&mut self) {
+        // SAFETY: the handle `new` opened for this watch, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
+/// The running Hex, watched from now on, or `None` when none answers or its
+/// process can't be opened for waiting. The pid comes from the discovery
+/// file, which `running_pid` has just checked is alive and answering, so the
+/// watch is taken while that Hex still runs.
+#[cfg(not(target_os = "macos"))]
+pub fn watch_running() -> Option<ExitWatch> {
+    ExitWatch::new(running_pid()?)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader, Write as _};
@@ -518,7 +717,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{Discovered, DiscoveryDocument, Endpoint, classify, send};
+    use super::{Discovered, Discovery, DiscoveryDocument, Endpoint, classify, send};
 
     const TOKEN: &str = "hex_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -531,20 +730,125 @@ mod tests {
         }
     }
 
+    /// A discovery file left by a Hex that stopped uncleanly, whose pid and
+    /// port now belong to something else that is alive and listening: here,
+    /// this test process and a listener of its own (#2887).
+    #[test]
+    fn a_leftover_file_naming_a_live_pid_and_port_does_not_stop_the_lock_holder() {
+        let directory = std::env::temp_dir().join(format!(
+            "hex-discovery-leftover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("local-api.json");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let leftover = DiscoveryDocument {
+            port: listener.local_addr().unwrap().port(),
+            pid: std::process::id(),
+            ..document(super::API_VERSION, TOKEN)
+        };
+        std::fs::write(&path, serde_json::to_vec(&leftover).unwrap()).unwrap();
+        assert!(
+            super::discovery_is_live(&leftover),
+            "the probe reads it as live"
+        );
+
+        let refused = super::prepare_discovery_path(&path, false).unwrap_err();
+        assert!(
+            format!("{refused}").contains("appears to be running"),
+            "without the lock the probe has the last word: {refused}"
+        );
+        super::prepare_discovery_path(&path, true)
+            .expect("the lock holder replaces a leftover file whatever it names");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn only_a_stopped_hex_counts_as_absent() {
         assert_eq!(
-            classify(&document("1", "bad"), false).unwrap(),
-            Discovered::Absent,
+            classify(&document("1", "bad"), false),
+            Discovery::Absent,
             "a stale file starts a service whatever it says"
         );
         assert!(matches!(
-            classify(&document(super::API_VERSION, TOKEN), true).unwrap(),
-            Discovered::Live(_)
+            classify(&document(super::API_VERSION, TOKEN), true),
+            Discovery::Compatible { pid: 42, .. }
         ));
-        let other = classify(&document("1", TOKEN), true).unwrap_err();
+        let other = super::select_endpoint(classify(&document("1", TOKEN), true)).unwrap_err();
         assert!(format!("{other}").contains("update Hex"), "{other}");
-        assert!(classify(&document(super::API_VERSION, "hex_x"), true).is_err());
+        assert!(
+            super::select_endpoint(classify(&document(super::API_VERSION, "hex_x"), true)).is_err()
+        );
+    }
+
+    #[test]
+    fn discovery_files_preserve_absence_incompatibility_and_read_errors() {
+        let directory = std::env::temp_dir().join(format!(
+            "hex-discovery-fixtures-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("local-api.json");
+        assert_eq!(
+            super::discover_at(&path, |_| panic!("absent files aren't probed")).unwrap(),
+            Discovery::Absent
+        );
+        for (version, token, live, incompatible) in [
+            (super::API_VERSION, TOKEN, false, false),
+            ("1", "bad", false, false),
+            (super::API_VERSION, TOKEN, true, false),
+            ("1", TOKEN, true, true),
+            (super::API_VERSION, "bad", true, true),
+        ] {
+            let document = document(version, token);
+            std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let found = || super::discover_at(&path, |_| live).unwrap();
+            assert_eq!(found().pid(), live.then_some(42));
+            assert_eq!(
+                matches!(found(), Discovery::Incompatible { pid: 42, .. }),
+                incompatible
+            );
+            let embedded = super::select_endpoint(found());
+            let control = super::control_endpoint(found());
+            if incompatible {
+                assert_eq!(
+                    embedded.unwrap_err().to_string(),
+                    control.unwrap_err().to_string()
+                );
+            } else if live {
+                let Discovered::Live(endpoint) = embedded.unwrap() else {
+                    panic!("live endpoint")
+                };
+                assert_eq!(control.unwrap(), endpoint);
+            } else {
+                assert_eq!(embedded.unwrap(), Discovered::Absent);
+                assert_eq!(control.unwrap_err().to_string(), "Hex is not running");
+            }
+        }
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(super::discover_at(&path, |_| panic!("invalid files aren't probed")).is_err());
+        // A directory at the file path deterministically fails read on every
+        // Unix runner, including root (unlike chmod 000).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error =
+            super::discover_at(&path, |_| panic!("unreadable files aren't probed")).unwrap_err();
+        assert!(error.to_string().contains("couldn't read"));
     }
 
     fn ready(url: &str, pid: u32, api_version: &str, token: &str) -> Vec<u8> {
@@ -656,12 +960,94 @@ mod tests {
             "/transcriptions?model=parakeet_v2",
             "audio/wav",
             &upload,
-            Duration::from_secs(10),
+            Some(Duration::from_secs(10)),
             1024 * 1024,
         )
         .unwrap();
         server.join().unwrap();
         assert_eq!(status, 409);
         assert_eq!(body, BODY);
+    }
+}
+
+/// The process wait `hex restart` uses, on every OS that takes it. The child
+/// half follows `desktop::process_exit`'s pattern: this same test binary,
+/// selected with `--exact`, switched into child mode by an environment
+/// variable.
+#[cfg(all(test, not(target_os = "macos")))]
+mod exit_watch_tests {
+    use std::io::Read as _;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::ExitWatch;
+
+    const CHILD: &str = "HEX_EXIT_WATCH_CHILD";
+    const CHILD_TEST: &str = "local_api::discovery::exit_watch_tests::stdin_child";
+
+    /// The child half: ends when its stdin closes. The parent holds the pipe
+    /// open while it takes the watch, so the child is running then, and closes
+    /// it to let the child exit, with no sleep to race.
+    #[test]
+    fn stdin_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let mut stdin = std::io::stdin();
+        let mut byte = [0_u8; 1];
+        let _ = stdin.read(&mut byte);
+    }
+
+    fn child() -> Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// `hex restart` takes the watch while the old Hex runs and needs it to
+    /// report that Hex's exit; a process still running must not read as gone.
+    #[test]
+    fn waiting_for_a_process_reports_whether_it_exited() {
+        assert!(ExitWatch::new(0).is_none(), "pid 0 is not a process");
+
+        let mut exiting = child();
+        let watch = ExitWatch::new(exiting.id()).expect("a running process can be watched");
+        // Closing the pipe ends the child; the parent reaps it here, so the
+        // watch must then see the pid gone. The output proves the filter found
+        // the child's test instead of the child exiting with none.
+        drop(exiting.stdin.take());
+        let output = exiting.wait_with_output().unwrap();
+        assert!(output.status.success(), "the child failed");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the child didn't run its test: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let started = Instant::now();
+        assert!(
+            watch.wait(Duration::from_secs(10)),
+            "the watch missed the exit"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the watch took {:?} to see the exit",
+            started.elapsed()
+        );
+
+        let mut staying = child();
+        let watch = ExitWatch::new(staying.id()).expect("a running process can be watched");
+        let started = Instant::now();
+        assert!(
+            !watch.wait(Duration::from_millis(300)),
+            "a live process read as exited"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let _ = staying.kill();
+        let _ = staying.wait();
     }
 }

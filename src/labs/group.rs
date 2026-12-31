@@ -1,8 +1,6 @@
 //! The area each Labs feature belongs to: Settings › Labs lists them under
 //! one collapsible header per group.
 
-use super::Feature;
-
 /// One area of Settings › Labs. Every feature picks one (`Feature::group`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Group {
@@ -60,102 +58,9 @@ impl Group {
     }
 }
 
-impl Feature {
-    /// The group Labs lists it under. Every feature picks one.
-    pub const fn group(self) -> Group {
-        match self {
-            Self::LiveText
-            | Self::FailureNotices
-            | Self::LiveTyping
-            | Self::NotchIndicator
-            | Self::VocabularyBiasing
-            | Self::ScreenVocabulary
-            | Self::PauseBrowser
-            | Self::KeepMicrophoneOpen
-            | Self::SkipPauses
-            | Self::VoiceFilter
-            | Self::HideMenuBarIcon
-            | Self::QuitClosesWindow
-            | Self::SettingsSearch
-            | Self::Appearance
-            | Self::ReleaseNotesLink
-            | Self::SpeakersOnly
-            | Self::Playground => Group::Dictation,
-            Self::SmartSpacing
-            | Self::SpokenFormatting
-            | Self::SpokenSymbols
-            | Self::FillerWords
-            | Self::CleanUpWithAppleIntelligence
-            | Self::KeepOnClipboard
-            | Self::CopyOnly
-            | Self::ReturnToApp
-            | Self::GnomeClipboardRestore
-            | Self::TypedText
-            | Self::TerminalPaste
-            | Self::OutputFixes
-            | Self::OpenCodeInWsl
-            | Self::ApiProcessing
-            | Self::ApiTimestamps
-            | Self::ApiBrowserAccess
-            | Self::PrintStart
-            | Self::ShellCompletions
-            | Self::YoloMode
-            | Self::CursorContext
-            | Self::VoicePrompt => Group::Output,
-            Self::KeepRecordings
-            | Self::HistoryStats
-            | Self::HistoryMultiSelect
-            | Self::RecentDictations
-            | Self::CopyDictationAudio => Group::History,
-            Self::Meetings
-            | Self::LiveChapters
-            | Self::SubtitleExport
-            | Self::StopWhenCallEnds
-            | Self::MovableMeetingCapsules
-            | Self::MeetingNotesVocabulary
-            | Self::MeetingFinishedEvent
-            | Self::FollowLiveTranscript
-            | Self::MoreCallApps
-            | Self::GnomeMeetingCapsules
-            | Self::MeetingImport
-            | Self::MeetingDescriptiveFilenames
-            | Self::MeetingNotesFile
-            | Self::ExpireMeetingAudio
-            | Self::CalendarMenu => Group::Meetings,
-            Self::Screenshots
-            | Self::AnnotateReplay
-            | Self::GnomeAnnotate
-            | Self::CopyCaptureZip
-            | Self::AutoPasteCapture => Group::Annotate,
-            Self::MouseShortcuts
-            | Self::SecondDictationShortcut
-            | Self::MoreDictationShortcuts
-            | Self::TerminalPasteShortcut
-            | Self::SidedChords
-            | Self::TapOrHold
-            | Self::DoubleTapModifiers
-            | Self::StandaloneSpecialKeys
-            | Self::SectionKeyAlone
-            | Self::MicrophoneKeyAlone
-            | Self::ShareShortcut
-            | Self::CapsLockDictation
-            | Self::PauseMenu => Group::Shortcuts,
-            Self::KeyboardModelSwitching
-            | Self::AppModelSwitching
-            | Self::UnloadIdle
-            | Self::PickerSortFilter
-            | Self::BenchmarkDetails
-            | Self::PickerActiveFirst
-            | Self::ModelInPlace
-            | Self::KQuantModels
-            | Self::PickerDownloaded
-            | Self::ParakeetUltra => Group::Models,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::Feature;
     use super::*;
 
     #[test]

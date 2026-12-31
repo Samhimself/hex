@@ -14,7 +14,7 @@ impl Feature {
     /// reader has already enforced any managed lock, and it is checked here
     /// as `encode` does.
     pub fn saved_on(self, settings: &AppSettings) -> bool {
-        self.on(settings) && self.shipped() && self.managed().is_none()
+        self.enabled_under(settings, crate::policy::Policy::current())
     }
 }
 
@@ -39,7 +39,7 @@ pub fn run(command: Option<&LabsCommand>) -> Result<()> {
         println!(
             "{}",
             crate::rune_ui::deep_link::labs_link(
-                crate::rune_ui::story_link::scheme(),
+                crate::rune_ui::deep_link::scheme(),
                 resolve(feature, Feature::shipped)?
             )
         );
@@ -137,7 +137,11 @@ fn live_typing_note() -> Option<&'static str> {
 
 /// The feature `name` names, if this OS has it and `reaches` admits it.
 /// Features that left Labs: `hex labs` still knows their names.
-const GRADUATED: [(&str, &str); 4] = [
+const GRADUATED: [(&str, &str); 47] = [
+    (
+        "meetings",
+        "meetings graduated: turn on Meetings in the Meetings pane, or hex settings set meetings.enabled true",
+    ),
     (
         "custom-models",
         "custom-models graduated: adding a model file and models found on this computer are always on now",
@@ -153,6 +157,174 @@ const GRADUATED: [(&str, &str); 4] = [
     (
         "restore-shortcut-default",
         "restore-shortcut-default graduated: Paste last dictation's shortcut always offers Reset when it isn't the default now",
+    ),
+    (
+        "follow-live-transcript",
+        "follow-live-transcript graduated: a recording meeting's transcript always follows the newest line now",
+    ),
+    (
+        "more-call-apps",
+        "more-call-apps graduated: Hex always offers to record calls in every call app and website it knows now",
+    ),
+    (
+        "meeting-notes-vocabulary",
+        "meeting-notes-vocabulary graduated: meeting titles and summaries always read your vocabulary now",
+    ),
+    (
+        "meeting-finished-event",
+        "meeting-finished-event graduated: the local API's GET /meetings/events is always available now",
+    ),
+    (
+        "subtitle-export",
+        "subtitle-export graduated: hex meetings show --srt and --vtt are always available now",
+    ),
+    (
+        "movable-meeting-capsules",
+        "movable-meeting-capsules graduated: every meeting capsule can be thrown to another corner now",
+    ),
+    (
+        "expire-meeting-audio",
+        "expire-meeting-audio moved: set Keep audio in Meetings › Settings › After a meeting, or hex settings set meetings.audio_retention",
+    ),
+    (
+        "stop-when-call-ends",
+        "stop-when-call-ends moved: turn on Stop when the call ends in Meetings › Settings › Calls, or hex settings set meetings.stop_when_call_ends true",
+    ),
+    (
+        "meeting-descriptive-filenames",
+        "meeting-descriptive-filenames moved: turn on Descriptive meeting file names in Meetings › Settings › Export, or hex settings set meetings.export.descriptive_filenames true",
+    ),
+    (
+        "meeting-notes-file",
+        "meeting-notes-file moved: turn on Separate notes file in Meetings › Settings › Export, or hex settings set meetings.export.notes_file true",
+    ),
+    (
+        "yearly-stats",
+        "yearly-stats moved: turn on Dictation stats in Settings › Labs, or hex labs on history-stats (it includes the year heatmap and all-time totals now)",
+    ),
+    (
+        "shell-completions",
+        "shell-completions graduated: hex completions <shell> always prints a completion script",
+    ),
+    (
+        "print-start",
+        "print-start graduated: hex dictation start --print works on macOS without a switch",
+    ),
+    (
+        "vocabulary-biasing",
+        "vocabulary-biasing graduated: Parakeet uses your vocabulary unless the boost is Off",
+    ),
+    (
+        "history-multi-select",
+        "history-multi-select graduated: select, copy, or delete several dictations in History",
+    ),
+    (
+        "picker-active-first",
+        "picker-active-first graduated: the speech model in use comes first in the picker",
+    ),
+    (
+        "release-notes-link",
+        "release-notes-link graduated: select the version in the sidebar to read a published build's notes",
+    ),
+    (
+        "app-model-switching",
+        "app-model-switching left Labs: saved mode choices and the existing opt-in still work",
+    ),
+    (
+        "quit-closes-window",
+        "quit-closes-window was removed: ⌘Q quits Hex",
+    ),
+    (
+        "api-browser-access",
+        "api-browser-access was removed: the local API no longer allows cross-origin browser requests",
+    ),
+    (
+        "dictate-while-annotating",
+        "dictate-while-annotating graduated: the dictation shortcut always dictates while an Annotate capture records now",
+    ),
+    (
+        "playground",
+        "playground was removed: use `hex app -- --list-scenes` and `--snap` for headless scene renders",
+    ),
+    (
+        "clean-up-what-i-say",
+        "clean-up-what-i-say graduated: Clean up what I say is on by default in Output, or hex settings set clean_up_what_i_say false",
+    ),
+    (
+        "clean-up-what-i-say-v2",
+        "clean-up-what-i-say-v2 graduated: Clean up what I say is on by default in Output, or hex settings set clean_up_what_i_say false",
+    ),
+    (
+        "screen-vocabulary",
+        "screen-vocabulary graduated: Words on screen is on by default in General › Advanced › Dictation on macOS, or hex settings set screen_vocabulary false",
+    ),
+    (
+        "learn-from-corrections",
+        "learn-from-corrections graduated: Learn from corrections is on by default in General › Advanced › Dictation on macOS, or hex settings set learn_from_corrections false",
+    ),
+    (
+        "speaker-names",
+        "speaker-names graduated: Speaker names is on by default in Meetings › Settings on macOS and Windows, or hex settings set meetings.speaker_names false",
+    ),
+    (
+        "live-chapters",
+        "live-chapters graduated: Live chapters is on by default in Meetings › Settings, or hex settings set meetings.live_chapters false",
+    ),
+    (
+        "transcript-edits",
+        "transcript-edits graduated: Select lines is always available on finished transcripts in Meetings now",
+    ),
+    (
+        "meeting-import",
+        "meeting-import graduated: Import audio… is always available in Meetings on macOS now",
+    ),
+    (
+        "failure-notices",
+        "failure-notices graduated: Failure notices are always on now, and a failed dictation says why beside the HUD",
+    ),
+    (
+        "confirm-long-cancels",
+        "confirm-long-cancels graduated: once a dictation has recorded for 5 seconds, cancelling takes two presses",
+    ),
+    (
+        "meeting-indicator-display",
+        "meeting-indicator-display graduated: a meeting capsule can be thrown to any display on macOS and Windows",
+    ),
+    (
+        "calendar-select-all",
+        "calendar-select-all graduated: Select all and Deselect all are in the Calendars menu in Meetings › Settings on macOS",
+    ),
+    (
+        "paste-last-picker",
+        "paste-last-picker graduated: on macOS, tap Paste Last for the newest dictation or annotation, or hold it to pick another",
+    ),
+    (
+        "sidebar-search",
+        "sidebar-search moved into new-settings-window: turn on New settings window, or hex labs on new-settings-window",
+    ),
+    (
+        "settings-rows",
+        "settings-rows is called new-settings-window now: hex labs on new-settings-window",
+    ),
+    (
+        "screenshots",
+        "screenshots moved into capture: turn on Capture, or hex labs on capture",
+    ),
+    (
+        "screen-recording",
+        "screen-recording moved into capture: turn on Capture, or hex labs on capture",
+    ),
+    (
+        "screenshot-auto-close",
+        "screenshot-auto-close moved into capture: turn on Capture and toggle screenshots.auto_close, or hex labs on capture",
+    ),
+    (
+        "screenshot-copy-closes",
+        "screenshot-copy-closes moved into capture: turn on Capture and toggle screenshots.copy_closes, or hex labs on capture",
+    ),
+    (
+        "unified-capture",
+        "unified-capture moved into capture: turn on Capture, or hex labs on capture",
     ),
 ];
 
@@ -174,12 +346,13 @@ pub(super) fn resolve(name: &str, reaches: impl Fn(Feature) -> bool + Copy) -> R
 }
 
 fn list(settings: &AppSettings) -> String {
-    let width = Feature::available()
+    let cards = || Feature::available();
+    let width = cards()
         .map(|feature| feature.name().len())
         .max()
         .unwrap_or_default();
     let mut out = String::new();
-    for feature in Feature::available() {
+    for feature in cards() {
         let on = feature.on(settings)
             || (feature == Feature::VoiceFilter
                 && crate::audio::hex_microphone::driver_bundle_installed());

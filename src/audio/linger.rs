@@ -22,6 +22,9 @@ pub(crate) struct MicrophoneLinger {
     /// When the window ends; `None` before the first idle pass and while a
     /// capture records.
     deadline: Option<Instant>,
+    /// The window a test drives instead of this process's lab setting.
+    #[cfg(test)]
+    window: Option<Duration>,
 }
 
 impl MicrophoneLinger {
@@ -37,7 +40,29 @@ impl MicrophoneLinger {
             self.deadline = None;
             return false;
         }
+        #[cfg(test)]
+        if let Some(window) = self.window {
+            return self.may_close_when_idle(now, Some(window));
+        }
         self.may_close_when_idle(now, window())
+    }
+
+    /// Keeps the microphone open for `window` as the lab would, without
+    /// reading this process's settings, so an owner test drives the real
+    /// reconcile path.
+    #[cfg(test)]
+    pub(crate) fn keep_open_for_test(&mut self, window: Duration) {
+        self.window = Some(window);
+    }
+
+    /// The configured post-capture window, if any.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn configured_window(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if self.window.is_some() {
+            return self.window;
+        }
+        window()
     }
 
     /// [`Self::may_close`] with `window` given, so a test drives it without
@@ -58,10 +83,6 @@ impl MicrophoneLinger {
     /// A capture started, its stream went away (a lingering stream that heard
     /// only digital silence closes now), or a capture sink took the
     /// microphone: no earlier window keeps it.
-    ///
-    /// Windows has no digital-silence reopen, so nothing there calls this
-    /// outside tests.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn clear(&mut self) {
         self.deadline = None;
     }

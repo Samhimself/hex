@@ -39,7 +39,9 @@ use crate::app_settings::{
 use crate::calendar::{AccessAnswer, CalendarAccess, CalendarSnapshot};
 use crate::desktop::host::DesktopAction;
 use crate::desktop::i18n::tr;
-use crate::desktop::login_item::{LoginItemFailure, LoginItemRequest, LoginItemWorker};
+use crate::desktop::login_item::{
+    LoginItemFailure, LoginItemRequest, LoginItemStatus, LoginItemWorker,
+};
 use crate::desktop::onboarding::{
     Input, PermissionAction, PermissionKind, PermissionState, ReturnFromSettings,
     StalePermissionTracker,
@@ -104,7 +106,10 @@ impl Backend {
                 | DesktopAction::RestartIntoUpdate
                 | DesktopAction::ConfirmUpdateSwitch
                 | DesktopAction::WindowFocused),
-            ) => crate::macos_rune::update_action(&action),
+            ) => match crate::macos_rune::update_action(&action) {
+                Err(error) if action.is_meeting_hold(&error) => Ok(()),
+                result => result,
+            },
             request => match &self.runtime {
                 Some(runtime) => runtime.send(request),
                 None => Err(eyre!("Hex's runtime is not running")),
@@ -202,7 +207,7 @@ impl ChordWatch {
         let watching = crate::suppression::dictation_key::watch(wake.clone());
         let (sender, results) = mpsc::channel();
         let chord_sender = sender.clone();
-        // Labs › Sided modifier chords is read once, as recording starts.
+        // Labs › Left and right keys is read once, as recording starts.
         let capture = Rc::new(RefCell::new(ChordCapture::with_sides(
             crate::labs::sided_modifier_chords(),
         )));
@@ -303,7 +308,7 @@ fn recorded_microphone_key(
 /// Turns key and modifier events into a chord: a key with its held
 /// modifiers, or the most modifier keys held at once when they are all
 /// released without a key, with the sides `recorded_sides` keeps (or,
-/// with Labs › Sided modifier chords on, the side each was pressed on).
+/// with Labs › Left and right keys on, the side each was pressed on).
 struct ChordCapture {
     peak: HotkeyModifiers,
     /// A key went down with these modifiers; their release records nothing.
@@ -379,7 +384,7 @@ impl ChordCapture {
         // refuses it while Labs › Microphone key alone is off. Plain ⌫ turns an
         // optional shortcut off, and `settings::validate` refuses it as a
         // binding.
-        let stands_alone = is_function_key(&key.label)
+        let stands_alone = HotkeyKey::is_function_name(&key.label)
             || is_navigation_key(code)
             || key.is_section()
             || key.is_microphone()
@@ -422,13 +427,6 @@ impl ChordCapture {
     }
 }
 
-fn is_function_key(label: &str) -> bool {
-    label
-        .strip_prefix('F')
-        .and_then(|number| number.parse::<u8>().ok())
-        .is_some_and(|number| (1..=20).contains(&number))
-}
-
 /// Home, End, Page Up, Page Down, and Help (Insert on PC keyboards): keys
 /// that type nothing, so, like a function key, one may be a shortcut alone,
 /// as it could before (#1138).
@@ -448,9 +446,16 @@ pub(super) fn validate_hotkey(
         target,
         ShortcutTarget::PasteLast
             | ShortcutTarget::TypedText
+            | ShortcutTarget::ModelSwitch
+            | ShortcutTarget::Meeting
             | ShortcutTarget::Cancel
             | ShortcutTarget::Screenshot
+            | ShortcutTarget::ScreenshotArea
+            | ShortcutTarget::ScreenshotWindow
+            | ShortcutTarget::ScreenshotScreen
+            | ShortcutTarget::ScreenshotHistory
             | ShortcutTarget::ScreenshotRecord
+            | ShortcutTarget::ScreenshotText
     ) && binding.key.is_none()
     {
         return Err(tr("Add a key"));
@@ -485,11 +490,11 @@ pub(super) fn focused_application_known() -> bool {
 }
 
 /// The native host reports the login item (`PlatformState::login_item`).
-pub(super) fn launch_at_login() -> Option<Result<bool, String>> {
+pub(super) fn launch_at_login() -> Option<Result<LoginItemStatus, String>> {
     None
 }
 
-pub(super) fn set_launch_at_login(_: bool) -> Result<bool, String> {
+pub(super) fn set_launch_at_login(_: bool) -> Result<LoginItemStatus, String> {
     Err("Launch at login goes through the macOS host".into())
 }
 
@@ -579,6 +584,9 @@ impl MacHost {
                     != PermissionState::Ready
                 {
                     let _ = crate::desktop::permission_guide::prompt_accessibility_trust();
+                    // macOS 27.3 moved posting key events to System & App
+                    // Protection Override, which lists Hex only after it asks.
+                    crate::desktop::permission_guide::request_post_event_access();
                     crate::desktop::permission_guide::show(PermissionKind::Accessibility);
                 }
             }
@@ -627,13 +635,29 @@ impl MacHost {
             MeetingRequest::Stop => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::Stop),
-            MeetingRequest::Import(path) => self
+            MeetingRequest::Import(path) => {
+                self.runtime()?
+                    .meeting(crate::meeting::MeetingRequest::Import(
+                        crate::meeting::import_request::ImportRequest::file(path),
+                    ))
+            }
+            MeetingRequest::DeleteTranscript { id, entries } => self
                 .runtime()?
-                .meeting(crate::meeting::MeetingRequest::Import(path)),
+                .meeting(crate::meeting::MeetingRequest::DeleteTranscript { id, entries }),
+            MeetingRequest::SetMicrophoneMuted(muted) => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::SetMicrophoneMuted(muted)),
+            MeetingRequest::SetPlaybackMuted(muted) => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::SetPlaybackMuted(muted)),
             MeetingRequest::Summarize(id) => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::Summarize(id)),
+            MeetingRequest::Retranscribe(request) => crate::meeting::retranscribe::perform(request),
             MeetingRequest::Rename { id, title } => crate::meeting::rename(&id, &title)
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}")),
+            MeetingRequest::SetTags { id, tags } => crate::meeting::tags::set_tags(&id, &tags)
                 .map(|_| ())
                 .map_err(|error| format!("{error:#}")),
             MeetingRequest::Trash(id) => {
@@ -684,6 +708,13 @@ impl NativeHost for MacHost {
                         == crate::capture_host::ScreenAccess::Off
                 {
                     self.note_permission_asked(kind);
+                    if kind == PermissionKind::Accessibility {
+                        // macOS 27.3 adds an app to System & App Protection
+                        // Override only after it requests posting key events
+                        // (and may show its Privacy & Security notification).
+                        // Below 27.3 the guide's switch already covers it.
+                        crate::desktop::permission_guide::request_post_event_access();
+                    }
                     crate::desktop::permission_guide::show(kind);
                 }
             }
@@ -691,6 +722,13 @@ impl NativeHost for MacHost {
                 if let Some(slot) = stale_slot(kind)
                     && !self.resetting[slot]
                 {
+                    // A reset starts a fresh grant cycle: the next grant may
+                    // spend the one 27.3 keystroke restart again.
+                    if kind == PermissionKind::Accessibility
+                        && crate::desktop::permission_guide::split_accessibility()
+                    {
+                        crate::desktop::onboarding::clear_post_event_restart();
+                    }
                     self.resetting[slot] = true;
                     self.stale[slot].note_asked(Instant::now());
                     let tx = self.reset_tx.clone();
@@ -723,6 +761,9 @@ impl NativeHost for MacHost {
             }
             PlatformRequest::OpenLoginItemSettings => {
                 let _ = self.request_login(LoginItemRequest::OpenSettings);
+            }
+            PlatformRequest::RefreshLoginItem => {
+                let _ = self.request_login(LoginItemRequest::Status);
             }
             PlatformRequest::InstallHexMicrophone
             | PlatformRequest::UninstallHexMicrophone
@@ -839,6 +880,14 @@ impl NativeHost for MacHost {
                 != "Accessibility",
         );
         changed |= update(
+            &mut state.accessibility_drag_supported,
+            crate::desktop::permission_guide::drag_supported(PermissionKind::Accessibility),
+        );
+        changed |= update(
+            &mut state.accessibility_split,
+            crate::desktop::permission_guide::split_accessibility(),
+        );
+        changed |= update(
             &mut state.activity_log,
             crate::app_paths::logs_dir()
                 .ok()
@@ -850,13 +899,47 @@ impl NativeHost for MacHost {
         let system_audio = crate::meeting::system_audio_ready();
         changed |= update(&mut state.permissions, permissions);
         changed |= update(&mut state.system_audio, system_audio);
+        // Below 27.3 there is no marker to read or clear, so neither the stat
+        // nor the removal runs.
+        if state.accessibility_split {
+            if state.accessibility_restart_done
+                && permissions.accessibility == PermissionState::Ready
+            {
+                // The grant is in: a later revocation may spend another restart.
+                crate::desktop::onboarding::clear_post_event_restart();
+            }
+            changed |= update(
+                &mut state.accessibility_restart_done,
+                crate::desktop::onboarding::post_event_restart_recorded(),
+            );
+        }
+        // A Screen Recording guide has nothing left to point at once Hex can
+        // record, or knows it must restart to: the guide's own preflight
+        // keeps the answer it read at launch, so the read that saw the grant
+        // closes it. It is watched while it shows, like the pane's row.
+        let screen_recording_guide =
+            crate::desktop::permission_guide::active(PermissionKind::ScreenRecording);
+        let screen_access = if screen_recording_guide
+            || state
+                .permissions_shown
+                .contains(&PermissionKind::ScreenRecording)
+        {
+            crate::capture_host::screen_access_watched()
+        } else {
+            crate::capture_host::screen_access()
+        };
+        if screen_recording_guide
+            && crate::desktop::permission_guide::screen_recording_answered(screen_access)
+        {
+            crate::desktop::permission_guide::close(PermissionKind::ScreenRecording);
+        }
         let asked_len = state.permissions_asked.len();
         state.permissions_asked.retain(|kind| match kind {
             PermissionKind::Microphone => permissions.microphone != PermissionState::Ready,
             PermissionKind::Accessibility => permissions.accessibility != PermissionState::Ready,
             PermissionKind::SystemAudio => !system_audio,
             PermissionKind::ScreenRecording => {
-                crate::capture_host::screen_access() == crate::capture_host::ScreenAccess::Off
+                screen_access == crate::capture_host::ScreenAccess::Off
             }
         });
         changed |= state.permissions_asked.len() != asked_len;
@@ -876,14 +959,7 @@ impl NativeHost for MacHost {
             ),
             (PermissionKind::SystemAudio, !system_audio),
             (PermissionKind::ScreenRecording, {
-                #[cfg(hex_capture)]
-                {
-                    crate::capture_host::screen_access() == crate::capture_host::ScreenAccess::Off
-                }
-                #[cfg(not(hex_capture))]
-                {
-                    false
-                }
+                screen_access == crate::capture_host::ScreenAccess::Off
             }),
         ] {
             let Some(slot) = stale_slot(kind) else {
@@ -1316,7 +1392,9 @@ impl ScrawlHost {
 /// Saves one change to the settings; the runtime publishes it to the
 /// window.
 #[cfg(hex_capture)]
-fn save_settings(change: impl FnOnce(&mut crate::app_settings::AppSettings)) -> Result<(), String> {
+pub(in crate::rune_ui) fn save_settings(
+    change: impl FnOnce(&mut crate::app_settings::AppSettings),
+) -> Result<(), String> {
     let mut settings =
         crate::app_settings::AppSettings::load().map_err(|error| format!("{error:#}"))?;
     let base = settings.clone();
@@ -1356,6 +1434,7 @@ fn configure_hud(runtime: &RuntimeHandle, lab: HudLab) {
         HudDemo::Recording => {
             runtime.indicator(Event::Started);
             runtime.indicator(Event::DemoVoice);
+            runtime.indicator(Event::Holding(lab.hold));
         }
         HudDemo::Transcribing | HudDemo::Processing => {
             runtime.indicator(Event::Submitted { job_id: 0 });
@@ -1417,6 +1496,34 @@ mod tests {
         );
         let chord = HotkeyBinding::paste_last_default();
         assert_eq!(validate_hotkey(ShortcutTarget::PasteLast, &chord), Ok(()));
+    }
+
+    #[test]
+    fn screenshot_shortcuts_need_a_key() {
+        let modifiers_only = HotkeyBinding {
+            modifiers: crate::app_settings::HotkeyModifiers::option_command(),
+            key: None,
+        };
+        for target in [
+            ShortcutTarget::Screenshot,
+            ShortcutTarget::ScreenshotArea,
+            ShortcutTarget::ScreenshotWindow,
+            ShortcutTarget::ScreenshotScreen,
+            ShortcutTarget::ScreenshotHistory,
+            ShortcutTarget::ScreenshotRecord,
+            ShortcutTarget::ScreenshotText,
+        ] {
+            assert_eq!(
+                validate_hotkey(target, &modifiers_only),
+                Err(tr("Add a key")),
+                "{target:?}"
+            );
+            assert_eq!(
+                validate_hotkey(target, &HotkeyBinding::screenshot_default()),
+                Ok(()),
+                "{target:?}"
+            );
+        }
     }
 
     const LEFT_OPTION: u64 = 0x0008_0020;
@@ -1802,7 +1909,7 @@ mod tests {
     }
 
     /// The recorder takes the ISO section key alone, as Linux's does; Labs ›
-    /// Section key alone is enforced by `settings::validate` before saving,
+    /// § key alone is enforced by `settings::validate` before saving,
     /// not by the recorder.
     #[test]
     fn the_section_key_records_alone() {

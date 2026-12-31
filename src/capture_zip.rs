@@ -1,10 +1,10 @@
-//! Labs › Copy captures as a zip: a written Annotate capture goes on the
+//! Labs › Copy a capture as one file: a written Annotate capture goes on the
 //! clipboard as one light zip file instead of its image and summary, so it
 //! attaches anywhere, including agent apps whose server runs elsewhere.
 
 use std::path::Path;
 
-/// Copies `bundle` as `<folder name>.scrawl.slim.zip` while the lab is on;
+/// Copies `bundle` as `<folder name>.slim.zip` while the lab is on;
 /// false leaves the caller to copy it as before. A failed build or clipboard
 /// write is logged and reads false too, so the normal copy still happens.
 pub(crate) fn copy_as_zip(bundle: &Path) -> bool {

@@ -1,13 +1,14 @@
 //! Shortcut keys a Labs feature allows, and the repair that puts a saved
 //! shortcut on one back while the feature is off: mouse buttons (Labs ›
 //! Mouse shortcuts, macOS), Menu, Pause, or Scroll Lock (Labs › Special
-//! keys alone, Linux), the ISO section key (Labs › Section key alone, Linux
+//! keys alone, Linux), a navigation key alone (the same Lab,
+//! Windows), the ISO section key (Labs › § key alone, Linux
 //! and macOS), the microphone key (Labs › Microphone key alone, macOS),
-//! shortcuts without a key (Labs › Double-tap on a lone
-//! modifier, macOS), and the persisted double-tap mode those need.
+//! shortcuts without a key (Labs › Double-tap Option, Command, or
+//! Globe, macOS), and the persisted double-tap mode those need.
 
 use super::hotkeys::{ISO_SECTION_KEY_CODE, MICROPHONE_KEY_CODE};
-use super::{AppSettings, HotkeyBinding, HotkeyKey, MAX_EXTRA_DICTATION_SHORTCUTS};
+use super::{AppSettings, HotkeyBinding, HotkeyKey, HotkeySlot, MAX_EXTRA_DICTATION_SHORTCUTS};
 
 impl HotkeyKey {
     /// Menu, Pause, or Scroll Lock: keys that type nothing, which Labs ›
@@ -22,7 +23,7 @@ impl HotkeyKey {
             || matches!(name.trim().to_ascii_lowercase().as_str(), "menu" | "pause")
     }
 
-    /// The § key, left of 1 on ISO keyboards, which Labs › Section key
+    /// The § key, left of 1 on ISO keyboards, which Labs › § key
     /// alone lets a shortcut use on its own (issue 1050). macOS knows it by
     /// virtual key code too, because a dead-key layout labels it `^`, `´`,
     /// or `` ` `` rather than §.
@@ -63,6 +64,22 @@ impl HotkeyKey {
             "insert" | "home" | "end" | "pageup" | "pagedown"
         )
     }
+
+    /// Whether `name` names Caps Lock: `capslock`, `caps_lock`, or
+    /// `Caps Lock`.
+    pub fn caps_lock_name(name: &str) -> bool {
+        name.trim()
+            .replace([' ', '_'], "")
+            .eq_ignore_ascii_case("capslock")
+    }
+
+    /// Whether `label` names a function key (`F1`–`F20`, any case).
+    pub fn is_function_name(label: &str) -> bool {
+        label
+            .strip_prefix(['F', 'f'])
+            .and_then(|number| number.parse::<u8>().ok())
+            .is_some_and(|number| (1..=20).contains(&number))
+    }
 }
 
 impl HotkeyBinding {
@@ -101,7 +118,7 @@ impl AppSettings {
             && crate::labs::Feature::StandaloneSpecialKeys.shipped()
     }
 
-    /// Whether Labs › Section key alone is on: on Linux and macOS a shortcut
+    /// Whether Labs › § key alone is on: on Linux and macOS a shortcut
     /// may be the ISO section key, left of 1, with no modifier.
     pub fn section_key_allowed(&self) -> bool {
         cfg!(any(target_os = "linux", target_os = "macos"))
@@ -118,7 +135,7 @@ impl AppSettings {
             && crate::labs::Feature::MicrophoneKeyAlone.shipped()
     }
 
-    /// Whether Labs › Double-tap on a lone modifier is on: Double-tap
+    /// Whether Labs › Double-tap Option, Command, or Globe is on: Double-tap
     /// shortcut mode accepts a dictation shortcut without a key (macOS).
     pub fn double_tap_modifiers_allowed(&self) -> bool {
         cfg!(target_os = "macos")
@@ -143,7 +160,7 @@ impl AppSettings {
         }
     }
 
-    /// With Labs › Section key alone off, a Linux or macOS shortcut on the
+    /// With Labs › § key alone off, a Linux or macOS shortcut on the
     /// ISO section key alone goes back to its default (an optional one is
     /// unbound), so the listener never registers one. The section key with a
     /// modifier is unaffected.
@@ -153,7 +170,7 @@ impl AppSettings {
         }
         if self.reset_shortcuts(HotkeyBinding::is_lone_section_key) {
             tracing::info!(
-                "reset section-key shortcuts without a modifier: Labs › Section key alone is off"
+                "reset section-key shortcuts without a modifier: Labs › § key alone is off"
             );
         }
     }
@@ -161,23 +178,28 @@ impl AppSettings {
     /// With Labs › Microphone key alone off, a macOS shortcut on the
     /// microphone key, with or without a modifier, goes back to its default
     /// (an optional one is unbound), so the listener never registers one.
-    /// The cancel and screenshot shortcuts are not in `reset_shortcuts`, so
-    /// they are reset here too.
     pub(crate) fn repair_microphone_key(&mut self) {
         if self.microphone_key_allowed() || !cfg!(target_os = "macos") {
             return;
         }
-        let mut reset = self.reset_shortcuts(HotkeyBinding::uses_microphone_key);
-        if self.cancel_hotkey.uses_microphone_key() {
-            self.cancel_hotkey = HotkeyBinding::cancel_default();
-            reset = true;
-        }
-        if self.screenshots.hotkey.uses_microphone_key() {
-            self.screenshots.hotkey = HotkeyBinding::screenshot_default();
-            reset = true;
-        }
-        if reset {
+        if self.reset_shortcuts(HotkeyBinding::uses_microphone_key) {
             tracing::info!("reset microphone-key shortcuts: Labs › Microphone key alone is off");
+        }
+    }
+
+    /// Labs › Translate's saved shortcut is cleared when it shares a chord
+    /// with another active shortcut, so one chord never translates beside
+    /// another capture. Runs when the lab turns on and on load.
+    pub(crate) fn repair_translate_hotkey(&mut self) {
+        if !crate::labs::Feature::Translate.saved_on(self) {
+            return;
+        }
+        let Some(binding) = self.translate_hotkey.clone() else {
+            return;
+        };
+        if self.hotkey_in_use(HotkeySlot::Translate, &binding) {
+            tracing::warn!("cleared a translate shortcut that shares another shortcut");
+            self.translate_hotkey = None;
         }
     }
 
@@ -224,7 +246,7 @@ impl AppSettings {
     /// Labs › More dictation shortcuts keeps at most
     /// [`MAX_EXTRA_DICTATION_SHORTCUTS`] rows, and each row's mode folds to
     /// one its binding can trigger (double-tap only needs a key, or Labs ›
-    /// Double-tap on a lone modifier). The rows stay saved while the Lab is
+    /// Double-tap Option, Command, or Globe). The rows stay saved while the Lab is
     /// off.
     pub(crate) fn repair_extra_dictation_shortcuts(&mut self) {
         self.extra_dictation_hotkeys
@@ -254,63 +276,6 @@ impl AppSettings {
             &mut self.paste_last_hotkey,
             "Paste last dictation",
         );
-    }
-
-    /// Puts back every shortcut `matches`: dictation, Paste last dictation,
-    /// and Annotate to their defaults, the optional ones unbound. Returns
-    /// whether any changed.
-    fn reset_shortcuts(&mut self, matches: impl Fn(&HotkeyBinding) -> bool) -> bool {
-        let mut reset = false;
-        if matches(&self.dictation_hotkey) {
-            self.dictation_hotkey = HotkeyBinding::default();
-            reset = true;
-        }
-        if self.paste_last_hotkey.as_ref().is_some_and(&matches) {
-            self.paste_last_hotkey = Some(HotkeyBinding::paste_last_default());
-            reset = true;
-        }
-        if self.raw_dictation_hotkey.as_ref().is_some_and(&matches) {
-            self.raw_dictation_hotkey = None;
-            reset = true;
-        }
-        if self.typed_text_hotkey.as_ref().is_some_and(&matches) {
-            self.typed_text_hotkey = None;
-            reset = true;
-        }
-        if self.second_dictation_hotkey.as_ref().is_some_and(&matches) {
-            self.second_dictation_hotkey = None;
-            reset = true;
-        }
-        for row in &mut self.extra_dictation_hotkeys {
-            if row.binding.as_ref().is_some_and(&matches) {
-                row.binding = None;
-                reset = true;
-            }
-        }
-        if self.terminal_paste_hotkey.as_ref().is_some_and(&matches) {
-            self.terminal_paste_hotkey = None;
-            reset = true;
-        }
-        #[cfg(hex_capture)]
-        if matches(&self.capture.hotkey) {
-            self.capture.hotkey = HotkeyBinding::capture_default();
-            reset = true;
-        }
-        #[cfg(hex_capture)]
-        if self.capture.replay_hotkey.as_ref().is_some_and(&matches) {
-            self.capture.replay_hotkey = None;
-            reset = true;
-        }
-        if self
-            .screenshots
-            .record_hotkey
-            .as_ref()
-            .is_some_and(&matches)
-        {
-            self.screenshots.record_hotkey = None;
-            reset = true;
-        }
-        reset
     }
 }
 
@@ -391,6 +356,81 @@ mod tests {
             crate::dictation::ShortcutMode::Hold,
             "the mode returns to Hold or double-tap"
         );
+    }
+
+    #[test]
+    fn caps_lock_names_are_not_labs_gated_special_or_navigation_keys() {
+        for name in ["capslock", "caps_lock", "Caps Lock", " caps lock "] {
+            assert!(HotkeyKey::caps_lock_name(name), "{name}");
+            let key = HotkeyKey::named(name);
+            assert_eq!(key.label, "Caps Lock");
+            assert!(!key.is_special());
+            assert!(!key.is_navigation());
+        }
+        assert!(!HotkeyKey::caps_lock_name("scroll lock"));
+    }
+
+    #[test]
+    fn special_keys_lab_off_keeps_caps_lock_and_repairs_only_windows_navigation() {
+        for name in ["capslock", "insert", "home", "end", "pageup", "pagedown"] {
+            let binding = HotkeyBinding {
+                modifiers: Default::default(),
+                key: Some(HotkeyKey::named(name)),
+            };
+            let mut settings = AppSettings {
+                dictation_hotkey: binding.clone(),
+                raw_dictation_hotkey: Some(binding.clone()),
+                ..Default::default()
+            };
+            settings.labs.standalone_special_keys = true;
+            settings.repair_special_keys();
+            assert_eq!(settings.dictation_hotkey, binding);
+            crate::labs::Feature::StandaloneSpecialKeys.set(&mut settings, false);
+            settings.repair_special_keys();
+            if cfg!(target_os = "windows") && name != "capslock" {
+                assert_eq!(
+                    settings.dictation_hotkey,
+                    HotkeyBinding::default(),
+                    "{name}"
+                );
+                assert_eq!(settings.raw_dictation_hotkey, None, "{name}");
+            } else {
+                assert_eq!(settings.dictation_hotkey, binding, "{name}");
+                assert_eq!(settings.raw_dictation_hotkey, Some(binding), "{name}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn caps_lock_survives_save_and_load_with_the_special_keys_lab_off() {
+        let sequence = crate::app_settings::SETTINGS_TEMP_SEQUENCE
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hex-caps-lock-settings-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for name in ["capslock", "insert", "home", "end", "pageup", "pagedown"] {
+            let binding = HotkeyBinding {
+                modifiers: Default::default(),
+                key: Some(HotkeyKey::named(name)),
+            };
+            let settings = AppSettings {
+                dictation_hotkey: binding.clone(),
+                ..Default::default()
+            };
+            settings.write_to(&path).unwrap();
+            let loaded = AppSettings::load_from(&path).unwrap();
+            assert!(!loaded.labs.standalone_special_keys);
+            if name == "capslock" {
+                assert_eq!(loaded.dictation_hotkey, binding);
+            } else {
+                assert_eq!(loaded.dictation_hotkey, HotkeyBinding::default(), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -560,5 +600,34 @@ mod tests {
             assert_eq!(settings.screenshots.hotkey, with_control);
             assert_eq!(settings.raw_dictation_hotkey, Some(with_control));
         }
+    }
+
+    /// A custom cancel key (F13) is no repair's business: every load-time
+    /// repair leaves it, and its Labs toggle, alone.
+    #[test]
+    fn a_custom_cancel_key_survives_every_shortcut_repair() {
+        let custom = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: 105,
+                label: "F13".into(),
+            }),
+        };
+        let mut settings = AppSettings {
+            shortcut_mode: crate::dictation::ShortcutMode::Hold,
+            cancel_hotkey: custom.clone(),
+            ..Default::default()
+        };
+        settings.labs.cancel_any_mode = true;
+        settings.repair_section_key();
+        settings.repair_microphone_key();
+        settings.repair_mouse_shortcuts();
+        settings.repair_special_keys();
+        settings.repair_bare_primary_clicks();
+        settings.repair_extra_dictation_shortcuts();
+        settings.normalize_double_tap_settings();
+        assert_eq!(settings.cancel_hotkey, custom);
+        assert!(settings.labs.cancel_any_mode);
+        assert_eq!(settings.active_cancel_hotkey(), Some(&custom));
     }
 }

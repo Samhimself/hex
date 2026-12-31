@@ -10,6 +10,7 @@ use crate::rune_hud::{Painter, Target, WINDOW};
 use crate::rune_ui::Ui;
 use rune::compose::Frame;
 use rune::render::EffectSite;
+use rune::wgpu;
 
 use super::fireworks::{self, is_fireworks_mark};
 
@@ -67,13 +68,12 @@ pub(crate) fn warm_later_pipelines(device: &wgpu::Device, format: wgpu::TextureF
     static WARMED: std::sync::Once = std::sync::Once::new();
     WARMED.call_once(|| {
         let device = device.clone();
-        // Rune's isolated layers draw into this format.
-        const LAYER: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
         let warm = move || {
             let mut renderer = rune::render::Renderer::new(&device, format);
-            renderer.add_format(&device, LAYER);
+            let layer = renderer.layer_format();
+            renderer.add_format(&device, layer);
             drop(renderer.first_use_ms(&device));
-            drop(Painter::with_color_space(&device, LAYER, true));
+            drop(Painter::with_color_space(&device, layer, true));
             drop(super::game::fx::GameFx::new(&device));
             drop(fireworks::Painter::new(&device));
         };
@@ -118,10 +118,9 @@ impl OnboardingGpu {
             &f.rt.instances,
             f.size,
         );
-        let dark = f.rt.env.system_dark;
         let (device, queue) = (f.device, f.queue);
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            self.paint(pass, site, device, queue, dark);
+            self.paint(pass, site, device, queue);
         });
         self.end();
     }
@@ -159,7 +158,6 @@ impl OnboardingGpu {
         site: &EffectSite<'_>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        dark: bool,
     ) {
         if is_fireworks_mark(site.mark) {
             if let Some(fireworks) = self.fireworks.as_mut() {
@@ -173,25 +171,13 @@ impl OnboardingGpu {
         hud.seen = true;
         let [x, y, w, h] = site.instance.rect;
         let [ox, oy] = site.origin;
-        let [tw, th] = site.size.map(|v| v as f32);
-        let [cx, cy, right, bottom] = site.instance.clip;
-        let left = (cx.max(x) - ox).clamp(0.0, tw).floor();
-        let top = (cy.max(y) - oy).clamp(0.0, th).floor();
-        let right = (right.min(x + w) - ox).clamp(0.0, tw).ceil();
-        let bottom = (bottom.min(y + h) - oy).clamp(0.0, th).ceil();
-        if w <= 0.0 || h <= 0.0 || right <= left || bottom <= top {
+        if w <= 0.0 || h <= 0.0 || site.scissor[2] == 0 || site.scissor[3] == 0 {
             return;
         }
         let target = Target {
             viewport: [x - ox, y - oy, w, h],
-            clip: [
-                left as u32,
-                top as u32,
-                (right - left) as u32,
-                (bottom - top) as u32,
-            ],
+            clip: site.scissor,
             scale: w / WINDOW.0,
-            dark,
         };
         let painter = hud
             .painters
