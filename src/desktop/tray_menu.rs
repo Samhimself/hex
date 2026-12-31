@@ -4,7 +4,11 @@
 //! picker, the update, Enable / Disable Hex, Quit Hex). Each tray maps a picked [`TrayCommand`]
 //! onto its own runtime.
 
-use crate::app_settings::AppSettings;
+use crate::app_settings::{
+    AppSettings, RemoteReadiness, RemoteTranscriptionBackend, remote_dictation_available,
+    remote_readiness, remote_transcription_enabled,
+};
+use crate::desktop::i18n::tr;
 use crate::transcription::models::{
     ModelDefinition, TranscriptionModelId, all_models, language_name,
 };
@@ -18,24 +22,80 @@ pub(crate) struct ModelMenuEntry {
     pub(crate) enabled: bool,
 }
 
+/// The tray's Remote dictation row: a remote backend has no
+/// `TranscriptionModelId`, so the menu names its backend, model, and
+/// readiness on its own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteMenuEntry {
+    pub(crate) title: String,
+    pub(crate) selected: bool,
+    pub(crate) enabled: bool,
+}
+
+/// The Remote dictation row for `settings` and its current readiness. Checked
+/// while remote dictation is active; clicking opens the Remote dictation
+/// dialog without switching the backend.
+pub(crate) fn remote_menu_entry(
+    settings: &AppSettings,
+    readiness: RemoteReadiness,
+) -> RemoteMenuEntry {
+    let remote = &settings.remote_transcription;
+    let backend = match remote.backend {
+        RemoteTranscriptionBackend::Console => tr("Console"),
+        RemoteTranscriptionBackend::Custom => tr("Custom API"),
+        RemoteTranscriptionBackend::Opencode => tr("OpenCode"),
+        RemoteTranscriptionBackend::OpencodeRemote => tr("Remote OpenCode"),
+    };
+    let title = match remote.model_label() {
+        Some(model) => format!(
+            "{} · {model} ({backend}, {})",
+            tr("Remote dictation"),
+            tr(readiness.summary())
+        ),
+        None => format!(
+            "{} · {backend} ({})",
+            tr("Remote dictation"),
+            tr(readiness.summary())
+        ),
+    };
+    RemoteMenuEntry {
+        title,
+        selected: remote_transcription_enabled(settings),
+        enabled: true,
+    }
+}
+
+/// The Remote dictation row when Labs › Remote dictation is enabled,
+/// reading the saved session without network work.
+pub(crate) fn remote_menu_entry_for(settings: &AppSettings) -> Option<RemoteMenuEntry> {
+    remote_dictation_available(settings)
+        .then(|| remote_menu_entry(settings, remote_readiness(settings)))
+}
+
 /// The available models `installed` reports downloaded, each with its
-/// remembered language. None can be picked while one is `preparing`, and
-/// the selected one never can.
+/// remembered language. None can be picked while one is `preparing`; while
+/// remote dictation runs, no local model is checked.
 pub(crate) fn model_menu_entries(
     settings: &AppSettings,
     preparing: bool,
     installed: impl Fn(&ModelDefinition, &str) -> bool,
 ) -> Vec<ModelMenuEntry> {
+    let remote = remote_transcription_enabled(settings);
     all_models()
         .into_iter()
         .filter(|model| model.available())
         .filter_map(|model| {
             let selection = settings.transcription_for_model(model.id);
-            installed(model, &selection.language).then(|| ModelMenuEntry {
-                model: model.id,
-                title: format!("{} · {}", model.name, language_name(&selection.language)),
-                selected: model.id == settings.transcription.model,
-                enabled: !preparing && model.id != settings.transcription.model,
+            installed(&model, &selection.language).then(|| {
+                let saved = model.id == settings.transcription.model;
+                let selected = saved && !remote;
+                let enabled = !preparing && (!saved || remote);
+                ModelMenuEntry {
+                    model: model.id,
+                    title: format!("{} · {}", model.name, language_name(&selection.language)),
+                    selected,
+                    enabled,
+                }
             })
         })
         .collect()
@@ -46,7 +106,7 @@ pub(crate) use tray::*;
 
 #[cfg(not(target_os = "macos"))]
 mod tray {
-    use super::ModelMenuEntry;
+    use super::{ModelMenuEntry, RemoteMenuEntry};
     use crate::desktop::events::VoiceState;
     use crate::desktop::host::DesktopUpdateStatus;
     use crate::desktop::i18n::tr;
@@ -61,6 +121,9 @@ mod tray {
         /// on the clipboard.
         CopyLastDictationAudio,
         UseModel(TranscriptionModelId),
+        /// The Remote dictation row: opens the Remote dictation dialog, never
+        /// switches the backend on its own.
+        OpenRemoteDictation,
         /// The update item: restart into it, download it, or switch channel.
         Update,
         ToggleListening,
@@ -69,6 +132,12 @@ mod tray {
         /// Stop & transcribe the recording meeting.
         StopMeeting,
         CopyLastMeeting,
+        /// Labs › Screen recording: start a standalone recording clip.
+        RecordScreen,
+        /// Labs › Screen recording: stop the recording clip.
+        StopScreenRecording,
+        /// Open the folder screenshots and screen recordings are saved to.
+        OpenRecordingsFolder,
     }
 
     impl TrayCommand {
@@ -84,6 +153,10 @@ mod tray {
                 "meeting-record" => Self::RecordMeeting,
                 "meeting-stop" => Self::StopMeeting,
                 "meeting-copy-last" => Self::CopyLastMeeting,
+                "screen-recording-record" => Self::RecordScreen,
+                "screen-recording-stop" => Self::StopScreenRecording,
+                "screen-recording-folder" => Self::OpenRecordingsFolder,
+                "remote-dictation" => Self::OpenRemoteDictation,
                 _ => Self::UseModel(id.strip_prefix("model:")?.parse().ok()?),
             })
         }
@@ -95,7 +168,17 @@ mod tray {
         Idle,
         Starting,
         Recording,
+        /// Stop was requested; the recorder finishes this meeting before it
+        /// takes another, so Record stays disabled.
+        Stopping,
         Transcribing,
+    }
+
+    /// The standalone screen recording, as the tray shows it.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum ScreenRecordingTray {
+        Idle,
+        Recording,
     }
 
     /// Everything the tray shows.
@@ -103,13 +186,18 @@ mod tray {
     pub(crate) struct TrayView {
         pub(crate) listening: bool,
         pub(crate) state: Option<VoiceState>,
-        pub(crate) update: Option<String>,
+        pub(crate) update: Option<crate::updater::UpdateOffer>,
         pub(crate) models: Vec<ModelMenuEntry>,
+        /// The Remote dictation row while Labs › Remote dictation is available.
+        pub(crate) remote: Option<RemoteMenuEntry>,
         /// `None` while Meetings is off.
         pub(crate) meetings: Option<MeetingTray>,
         /// Labs › Copy dictation audio: `None` hides its item, `Some`
         /// lists it, enabled while a kept recording can be copied.
         pub(crate) dictation_audio: Option<bool>,
+        /// Labs › Screen recording: `None` while the Lab is off and no clip
+        /// is recording.
+        pub(crate) screen_recording: Option<ScreenRecordingTray>,
     }
 
     impl TrayView {
@@ -122,10 +210,12 @@ mod tray {
             Self {
                 listening,
                 state: state.filter(|_| listening),
-                update: update_label(update),
+                update: crate::updater::offer(update),
                 models,
+                remote: None,
                 meetings: None,
                 dictation_audio: None,
+                screen_recording: None,
             }
         }
 
@@ -188,6 +278,9 @@ mod tray {
                     MeetingTray::Recording => {
                         TrayItem::action("meeting-stop", tr("Stop & transcribe"))
                     }
+                    MeetingTray::Stopping => {
+                        TrayItem::action("meeting-stopping", tr("Stopping…")).enabled(false)
+                    }
                     MeetingTray::Transcribing => {
                         TrayItem::action("meeting-transcribing", tr("Transcribing…")).enabled(false)
                     }
@@ -197,41 +290,72 @@ mod tray {
                     tr("Copy last meeting transcript"),
                 ));
             }
-            if !self.models.is_empty() {
+            if let Some(screen_rec) = self.screen_recording {
                 menu.push(TrayItem::Separator);
-                menu.push(TrayItem::action("models", tr("Speech model")).enabled(false));
-                menu.extend(self.models.iter().map(|entry| {
-                    let mark = if entry.selected { "✓ " } else { "    " };
-                    TrayItem::action(
+                // The disabled recording row takes an id of its own so tray
+                // hosts like GNOME's AppIndicators don't keep it disabled
+                // when the same id comes back enabled (#1287).
+                match screen_rec {
+                    ScreenRecordingTray::Idle => {
+                        menu.push(TrayItem::action(
+                            "screen-recording-record",
+                            tr("Record screen"),
+                        ));
+                    }
+                    ScreenRecordingTray::Recording => {
+                        menu.push(
+                            TrayItem::action("screen-recording-active", tr("Recording screen…"))
+                                .enabled(false),
+                        );
+                        menu.push(TrayItem::action(
+                            "screen-recording-stop",
+                            tr("Stop screen recording"),
+                        ));
+                    }
+                }
+                menu.push(TrayItem::action(
+                    "screen-recording-folder",
+                    tr("Open recordings folder"),
+                ));
+            }
+            if !self.models.is_empty() || self.remote.is_some() {
+                menu.push(TrayItem::Separator);
+                let mut items = Vec::new();
+                if let Some(remote) = &self.remote {
+                    items.push(
+                        TrayItem::check("remote-dictation", remote.title.clone(), remote.selected)
+                            .enabled(remote.enabled),
+                    );
+                }
+                items.extend(self.models.iter().map(|entry| {
+                    TrayItem::check(
                         format!("model:{}", entry.model.as_str()),
-                        format!("{mark}{}", entry.title),
+                        entry.title.clone(),
+                        entry.selected,
                     )
                     .enabled(entry.enabled)
                 }));
+                menu.push(TrayItem::submenu(tr("Speech model"), items));
             }
             menu.push(TrayItem::Separator);
-            menu.extend(
-                self.update
-                    .as_ref()
-                    .map(|label| TrayItem::action("update", label.clone())),
+            // A stop under way still holds Restart to update: the recorder
+            // is finishing that meeting.
+            let meeting_recording = matches!(
+                self.meetings,
+                Some(MeetingTray::Recording | MeetingTray::Stopping)
             );
+            menu.extend(self.update.as_ref().map(|offer| {
+                // Distinct id while disabled so tray hosts like GNOME's
+                // AppIndicators don't keep it stuck disabled (#1287).
+                if offer.is_held(meeting_recording) {
+                    TrayItem::action("update-held", offer.label.clone()).enabled(false)
+                } else {
+                    TrayItem::action("update", offer.label.clone())
+                }
+            }));
             menu.push(TrayItem::action("toggle", tr("Enable / Disable Hex")));
             menu.push(TrayItem::action("quit", tr("Quit Hex")));
             menu
-        }
-    }
-
-    /// The update the window's sidebar offers: Restart to update once a
-    /// managed install has staged it, Download update for an install that
-    /// cannot apply it itself, or the channel switch.
-    fn update_label(status: &DesktopUpdateStatus) -> Option<String> {
-        match status {
-            DesktopUpdateStatus::ReadyToRestart => Some(tr("Restart to update").to_owned()),
-            DesktopUpdateStatus::Available => Some(tr("Download update").to_owned()),
-            DesktopUpdateStatus::SwitchAvailable { channel, version } => {
-                Some(crate::updater::switch_label(channel, version))
-            }
-            _ => None,
         }
     }
 
@@ -239,13 +363,17 @@ mod tray {
     pub(crate) fn update_action(
         status: &DesktopUpdateStatus,
     ) -> Option<crate::desktop::host::DesktopAction> {
-        use crate::desktop::host::DesktopAction;
-        match status {
-            DesktopUpdateStatus::ReadyToRestart => Some(DesktopAction::RestartIntoUpdate),
-            DesktopUpdateStatus::Available => Some(DesktopAction::OpenUpdate),
-            DesktopUpdateStatus::SwitchAvailable { .. } => Some(DesktopAction::ConfirmUpdateSwitch),
-            _ => None,
+        crate::updater::offer(status).map(|offer| offer.action)
+    }
+
+    /// Creates the configured recordings folder when missing, then opens it
+    /// in the OS file manager.
+    pub(crate) fn open_recordings_folder() {
+        let folder = crate::app_settings::screenshot_settings().folder();
+        if let Err(error) = std::fs::create_dir_all(&folder) {
+            tracing::warn!(%error, "could not create the recordings folder");
         }
+        crate::meeting::open_folder(&folder);
     }
 }
 
@@ -286,6 +414,47 @@ mod tests {
         assert!(model_menu_entries(&settings, false, |_, _| false).is_empty());
     }
 
+    #[test]
+    fn a_local_model_stays_clickable_while_remote_dictates() {
+        let mut settings = AppSettings::default();
+        settings.remember_transcription(TranscriptionSelection::default());
+        let installed = |model: &ModelDefinition, _: &str| {
+            matches!(
+                model.id,
+                TranscriptionModelId::ParakeetUnifiedEnglish
+                    | TranscriptionModelId::WhisperLargeV3Turbo
+            )
+        };
+        let local = model_menu_entries(&settings, false, installed);
+        let saved = local
+            .iter()
+            .find(|entry| entry.model == settings.transcription.model)
+            .expect("the saved local model is installed");
+        assert!(saved.selected, "Local checks the saved local model");
+        assert!(!saved.enabled, "the saved local model is already in use");
+
+        settings.labs.remote_dictation = true;
+        settings.remote_transcription.backend =
+            crate::app_settings::RemoteTranscriptionBackend::Console;
+        settings.remote_transcription.use_for.dictation = true;
+        let console = model_menu_entries(&settings, false, installed);
+        let saved = console
+            .iter()
+            .find(|entry| entry.model == settings.transcription.model)
+            .expect("the saved local model is installed");
+        assert!(
+            console.iter().all(|entry| !entry.selected),
+            "remote dictation must not leave a local model checked"
+        );
+        assert!(saved.enabled, "the retained local model stays clickable");
+        assert!(
+            model_menu_entries(&settings, true, installed)
+                .iter()
+                .all(|entry| !entry.enabled),
+            "a preparation still disables every local row"
+        );
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn tray_menu_ids_round_trip_and_show_the_state() {
@@ -301,14 +470,20 @@ mod tests {
             &DesktopUpdateStatus::ReadyToRestart,
             models,
         );
+        fn collect_ids<'a>(items: &'a [rune::TrayItem], out: &mut Vec<&'a str>) {
+            for item in items {
+                match item {
+                    rune::TrayItem::Action { id, .. } | rune::TrayItem::Check { id, .. } => {
+                        out.push(id.as_str());
+                    }
+                    rune::TrayItem::Submenu { items, .. } => collect_ids(items, out),
+                    _ => {}
+                }
+            }
+        }
         let menu = view.menu();
-        let ids: Vec<&str> = menu
-            .iter()
-            .filter_map(|item| match item {
-                rune::TrayItem::Action { id, .. } => Some(id.as_str()),
-                _ => None,
-            })
-            .collect();
+        let mut ids = Vec::new();
+        collect_ids(&menu, &mut ids);
         let model_id = format!("model:{}", settings.transcription.model.as_str());
         assert_eq!(
             ids,
@@ -316,13 +491,33 @@ mod tests {
                 "status",
                 "show",
                 "paste-last",
-                "models",
                 model_id.as_str(),
                 "update",
                 "toggle",
                 "quit"
             ]
         );
+        let submenu = menu
+            .iter()
+            .find_map(|item| match item {
+                rune::TrayItem::Submenu {
+                    label,
+                    enabled,
+                    items,
+                } if label == "Speech model" => Some((*enabled, items.as_slice())),
+                _ => None,
+            })
+            .expect("Speech model submenu");
+        assert!(submenu.0);
+        assert!(matches!(
+            submenu.1,
+            [rune::TrayItem::Check {
+                id,
+                label,
+                enabled: false,
+                checked: true,
+            }] if id == &model_id && !label.starts_with('✓')
+        ));
         assert_eq!(
             TrayCommand::from_id(&model_id),
             Some(TrayCommand::UseModel(settings.transcription.model))
@@ -400,9 +595,43 @@ mod tests {
             meeting_id(MeetingTray::Idle),
             meeting_id(MeetingTray::Recording),
         ];
-        for disabled in [MeetingTray::Starting, MeetingTray::Transcribing] {
+        for disabled in [
+            MeetingTray::Starting,
+            MeetingTray::Stopping,
+            MeetingTray::Transcribing,
+        ] {
             assert!(!enabled.contains(&meeting_id(disabled)));
         }
+        // Restart to update is dimmed under its own id while a meeting
+        // records or stops; Download update stays enabled.
+        for held in [MeetingTray::Recording, MeetingTray::Stopping] {
+            let held_view = TrayView {
+                meetings: Some(held),
+                ..view.clone()
+            };
+            assert!(
+                matches!(
+                    held_view.menu().into_iter().find(|item| matches!(
+                        item,
+                        rune::TrayItem::Action { id, .. } if id == "update-held"
+                    )),
+                    Some(rune::TrayItem::Action { enabled: false, .. })
+                ),
+                "{held:?} holds Restart to update"
+            );
+        }
+        assert_eq!(TrayCommand::from_id("update-held"), None);
+        let download_in_meeting = TrayView {
+            meetings: Some(MeetingTray::Recording),
+            ..TrayView::new(true, None, &DesktopUpdateStatus::Available, Vec::new())
+        };
+        assert!(matches!(
+            download_in_meeting.menu().into_iter().find(|item| matches!(
+                item,
+                rune::TrayItem::Action { id, .. } if id == "update"
+            )),
+            Some(rune::TrayItem::Action { enabled: true, .. })
+        ));
         let stopped = TrayView::new(
             false,
             Some(VoiceState::Dictating),
@@ -410,5 +639,96 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(stopped.tooltip(), "Hex Dictation");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn tray_menu_lists_screen_recording_controls_only_when_enabled_or_recording() {
+        use crate::desktop::host::DesktopUpdateStatus;
+        let view = TrayView::new(true, None, &DesktopUpdateStatus::Current, Vec::new());
+        let action_ids = |view: &TrayView| -> Vec<String> {
+            view.menu()
+                .into_iter()
+                .filter_map(|item| match item {
+                    rune::TrayItem::Action { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Labs › Screen recording off and nothing recording hides its items.
+        assert!(
+            action_ids(&view)
+                .iter()
+                .all(|id| !id.starts_with("screen-recording-"))
+        );
+        let idle = TrayView {
+            screen_recording: Some(ScreenRecordingTray::Idle),
+            ..view.clone()
+        };
+        assert_eq!(
+            action_ids(&idle),
+            [
+                "show",
+                "paste-last",
+                "screen-recording-record",
+                "screen-recording-folder",
+                "toggle",
+                "quit",
+            ]
+        );
+        let recording = TrayView {
+            screen_recording: Some(ScreenRecordingTray::Recording),
+            ..view.clone()
+        };
+        assert_eq!(
+            action_ids(&recording),
+            [
+                "show",
+                "paste-last",
+                "screen-recording-active",
+                "screen-recording-stop",
+                "screen-recording-folder",
+                "toggle",
+                "quit",
+            ]
+        );
+        // The active recording status is disabled and never reuses an
+        // enabled action's id (#1287).
+        assert!(matches!(
+            recording.menu().into_iter().find(|item| matches!(
+                item,
+                rune::TrayItem::Action { id, .. } if id == "screen-recording-active"
+            )),
+            Some(rune::TrayItem::Action { enabled: false, .. })
+        ));
+        assert_eq!(
+            TrayCommand::from_id("screen-recording-record"),
+            Some(TrayCommand::RecordScreen)
+        );
+        assert_eq!(
+            TrayCommand::from_id("screen-recording-stop"),
+            Some(TrayCommand::StopScreenRecording)
+        );
+        assert_eq!(TrayCommand::from_id("screen-recording-active"), None);
+        assert_eq!(
+            TrayCommand::from_id("screen-recording-folder"),
+            Some(TrayCommand::OpenRecordingsFolder)
+        );
+        // Screen recording sits after Meetings and before the speech model.
+        let both = TrayView {
+            meetings: Some(MeetingTray::Idle),
+            screen_recording: Some(ScreenRecordingTray::Idle),
+            ..view
+        };
+        let ids = action_ids(&both);
+        let meeting = ids
+            .iter()
+            .position(|id| id == "meeting-copy-last")
+            .expect("meeting item");
+        let record = ids
+            .iter()
+            .position(|id| id == "screen-recording-record")
+            .expect("record screen item");
+        assert_eq!(record, meeting + 1);
     }
 }

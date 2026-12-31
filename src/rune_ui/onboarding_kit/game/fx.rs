@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use rune::Color;
 use rune::compose::Frame;
 use rune::render::EffectSite;
+use rune::wgpu;
 
 use super::super::gpu_stage::{OnboardingGpu, is_onboard_mark};
 use crate::rune_ui::Ui;
@@ -243,6 +244,7 @@ const DESTINATION_OUT: wgpu::BlendState = wgpu::BlendState {
 
 impl GameFx {
     pub(crate) fn new(device: &wgpu::Device) -> GameFx {
+        wgpu::register_wgsl_compiler();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("game fx"),
             source: wgpu::ShaderSource::Wgsl(include_str!("fx.wgsl").into()),
@@ -460,7 +462,6 @@ impl GameFx {
         let bolts = fx.bolts.len() as u32;
         let motes = fx.motes.len() as u32;
         let tones = fx.tones;
-        let dark = f.rt.env.system_dark;
         let mut used = 0u64;
         f.ui.draw_with(
             f.encoder,
@@ -471,7 +472,7 @@ impl GameFx {
                     return;
                 };
                 if is_onboard_mark(site.mark) {
-                    hud.paint(pass, site, device, queue, dark);
+                    hud.paint(pass, site, device, queue);
                     return;
                 }
                 if !is_game_mark(mark) || used >= SLOTS {

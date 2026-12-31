@@ -101,11 +101,14 @@ fn keyboard_model_switching_maps_enabled_sources_to_an_installed_model_and_langu
             language: "es".into(),
         })
     );
-    let german = crate::transcription::models::definition(TranscriptionModelId::ParakeetV3)
-        .language_choices()
-        .iter()
-        .position(|code| *code == "de")
-        .unwrap();
+    // The language menu sorts by name, so German's index comes from there.
+    let german = crate::transcription::models::menu_order(
+        &crate::transcription::models::definition(TranscriptionModelId::ParakeetV3)
+            .language_choices(),
+    )
+    .iter()
+    .position(|code| *code == "de")
+    .unwrap();
     tap(&mut rt, "input-source-language0-trigger");
     tap(&mut rt, &format!("input-source-language0-item{german}"));
     assert_eq!(mapping(&rt).unwrap().language, "de");
@@ -118,6 +121,8 @@ fn keyboard_model_switching_maps_enabled_sources_to_an_installed_model_and_langu
 #[test]
 fn a_one_language_model_shows_its_language_fixed() {
     let rt = runtime("mac-input-source-models");
+    // A row naming the lab heads the keyboard languages.
+    assert!(rt.find("input-sources").is_some());
     // ABC maps to Parakeet Unified English, which has only English.
     assert!(rt.find("input-source-language0").is_some());
     assert!(rt.find("input-source-language0-trigger").is_none());
@@ -125,4 +130,25 @@ fn a_one_language_model_shows_its_language_fixed() {
     assert!(rt.find("input-source-language1-trigger").is_some());
     // Spanish doesn't switch, so it has no language.
     assert!(rt.find("input-source-language2").is_none());
+}
+
+#[test]
+fn model_switch_other_model_shows_when_the_desktop_binds_the_keys() {
+    // #4606: with the desktop owning shortcuts, Hex hides its key recorders
+    // but still lets you choose the other model, and lists the command.
+    let mut rt = runtime("commands");
+    rt.state.settings.labs.model_switch_shortcut = true;
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("model-switch-other").is_some(), "other model row");
+    assert!(rt.find("model-switch-command").is_some(), "command row");
+    assert!(
+        rt.find("model-switch-shortcut").is_none(),
+        "no key recorder"
+    );
+    rt.state.settings.labs.model_switch_shortcut = false;
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("model-switch-other").is_none());
+    assert!(rt.find("model-switch-command").is_none());
 }

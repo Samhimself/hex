@@ -12,7 +12,7 @@ const COLS = Math.floor(SIZE / (SLOT_W * S))
 const ROWS = Math.floor(SIZE / (SLOT_H * S))
 
 const SANS = '"Inter Variable", ui-sans-serif, system-ui'
-const MONO = 'ui-monospace, "SF Mono", Menlo, monospace'
+const MONO = '"OpenMono", ui-monospace, "SF Mono", Menlo, monospace'
 
 // Dax, Jay and Frank are Kit's teammates (their real X avatars); every other sender is invented,
 // with a generated portrait. Everything anyone "says" here is invented and meant affectionately.
@@ -173,7 +173,7 @@ const LAYOUT = {
   tweet: { w: 340, h: 132 },
   discord: { w: 340, h: 118 },
   opencode: { w: 360, h: 200 },
-  keycap: { w: 124, h: 102 },
+  keycap: { w: 110, h: 110 },
 }
 
 function rr(ctx, x, y, w, h, r) {
@@ -842,8 +842,9 @@ Object.assign(DRAW, {
     ctx.lineTo(sx + 4.5, by - 0.5)
     ctx.stroke()
   },
-  // Tactile ⌥ Option keycap rendered into the atlas so it shatters into real Voronoi chunks.
-  keycap(ctx, _c, w, h) {
+  // Tactile shortcut keycap rendered into the atlas so it shatters into real Voronoi chunks.
+  // `key` is the legend the hero keycap shows: "option", "alt", or "alt + space".
+  keycap(ctx, c, w, h) {
     // 1. Switch well & glowing amber LED underglow
     ctx.save()
     const glow = ctx.createRadialGradient(w * 0.5, h * 0.78, 4, w * 0.5, h * 0.68, w * 0.54)
@@ -897,27 +898,37 @@ Object.assign(DRAW, {
     ctx.lineWidth = 1.1
     ctx.stroke()
 
-    // 4. ⌥ Option glyph at top-right of dish
-    ctx.save()
-    ctx.translate(dX + dW - 12 - 22, dY + 10)
-    ctx.scale(22 / 24, 18 / 18)
-    ctx.strokeStyle = "rgba(248, 249, 252, 0.96)"
-    ctx.lineWidth = 2.25
-    ctx.lineCap = "round"
-    ctx.lineJoin = "round"
-    ctx.shadowColor = "rgba(255, 196, 110, 0.65)"
-    ctx.shadowBlur = 8
-    ctx.stroke(path2d("M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3"))
-    ctx.restore()
+    const key = c?.key ?? "option"
 
-    // 5. "option" legend at bottom-left of dish
+    // 4. The Mac's ⌥ glyph at top-right of the dish; the Windows and Linux keys have none. (The page's key: 19.2 x
+    // 15.7 px in a 16 px unit, 8.8 px in from the dish's edge.)
+    if (key === "option") {
+      ctx.save()
+      ctx.translate(dX + dW - 8.8 - 19.2, dY + 11.15)
+      ctx.scale(19.2 / 24, 15.7 / 18)
+      ctx.strokeStyle = "rgba(248, 249, 252, 0.96)"
+      ctx.lineWidth = 2.25
+      ctx.lineCap = "round"
+      ctx.lineJoin = "round"
+      ctx.shadowColor = "rgba(255, 196, 110, 0.65)"
+      ctx.shadowBlur = 8
+      ctx.stroke(path2d("M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3"))
+      ctx.restore()
+    }
+
+    // 5. The legend at top-left of dish, its middle on the glyph's (19 px under the dish's top); a chord
+    // ("alt + space") is one line in one size.
     ctx.save()
-    ctx.font = `560 14.5px ${SANS}`
     ctx.fillStyle = "rgba(248, 249, 252, 0.96)"
     ctx.textBaseline = "alphabetic"
     ctx.shadowColor = "rgba(255, 196, 110, 0.55)"
     ctx.shadowBlur = 8
-    ctx.fillText("option", dX + 12, dY + dH - 10)
+    ctx.font = `560 13.1px ${SANS}`
+    ctx.fillText(key, dX + 8.8, dY + 23.8)
+    // 6. The hint the key carries at rest, at bottom-left, as the page's key shows it when it breaks.
+    ctx.shadowBlur = 0
+    ctx.fillStyle = "rgba(244, 244, 246, 0.48)"
+    ctx.fillText("Play", dX + 8.8, dY + dH - 10)
     ctx.restore()
   },
 })
@@ -1020,12 +1031,13 @@ export class Cards {
     return c
   }
 
-  makeKeycap() {
+  makeKeycap(key = "option") {
     const L = LAYOUT.keycap
     const c = {
       kind: "keycap",
       layout: "keycap",
       item: "__keycap__",
+      key,
       w: L.w,
       h: L.h,
       sw: L.w + PAD * 2,

@@ -66,7 +66,13 @@ fn read(path: &Path) -> Result<(Vec<f32>, u32)> {
         }
     };
     let channels = usize::from(spec.channels.max(1));
-    let mono = super::mono(&samples, channels, |sample| *sample);
+    // Mixed in stream-sized blocks, as a live callback would deliver them.
+    let mut downmix = super::downmix::Downmix::new(channels, spec.sample_rate);
+    let block = channels * (spec.sample_rate / CHUNKS_PER_SECOND).max(1) as usize;
+    let mono: Vec<f32> = samples
+        .chunks(block)
+        .flat_map(|block| downmix.mono(block, |sample| *sample))
+        .collect();
     if mono.len() < (spec.sample_rate / CHUNKS_PER_SECOND) as usize {
         return Err(eyre!("the audio fixture {} holds no audio", path.display()));
     }
@@ -111,11 +117,15 @@ pub(super) fn open(path: &Path) -> Result<AudioInput> {
     );
     Ok(AudioInput {
         _stream: None,
+        #[cfg(target_os = "macos")]
+        stereo_lease: None,
         chunks,
         sample_rate,
         device_name: NAME.into(),
         uid: None,
         selection: Selection::InUse,
+        transport: super::transport::Transport::Other,
+        voice_path: super::stream::VoicePath::Raw,
         stream_errors,
         watch_service_restarts: false,
         restart_generation: super::audio_service_restart_generation(),
@@ -123,6 +133,7 @@ pub(super) fn open(path: &Path) -> Result<AudioInput> {
         stall_after: Some(STREAM_STALL_TIMEOUT),
         last_delivery: Mutex::new(Instant::now()),
         reported_period: AtomicBool::new(false),
+        replay: Mutex::default(),
     })
 }
 

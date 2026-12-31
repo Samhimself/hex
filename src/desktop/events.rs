@@ -122,6 +122,10 @@ pub enum DictationPhase {
     /// The paste shortcut was sent. No platform confirms that the focused
     /// application accepted it, so this does not prove the text landed.
     Pasted,
+    /// No paste chord was sent: the text stayed on the clipboard, because the
+    /// window in front could not take one (the Windows desktop or a taskbar),
+    /// or Labs › Copy dictation only is on.
+    Copied,
     /// `hex dictation stop --print` received the text instead of a paste.
     Printed,
     Edited,
@@ -129,6 +133,8 @@ pub enum DictationPhase {
     // Retained so activity readers can decode records written by older releases.
     Logged,
     Repasted,
+    // Retained, like `Logged`, for records from before Option-Control-V
+    // was removed.
     MeetingPasted,
     Failed(String),
 }
@@ -137,6 +143,14 @@ pub enum DictationPhase {
 pub struct DictationProcessing {
     pub profile: String,
     pub latency_ms: u64,
+    /// The OpenCode rewrite model this processing ran against, as
+    /// `provider/id`: the one that answered, or on failure the one the request
+    /// asked for. Absent when no model was named (OpenCode's own default
+    /// answered, or an automatic choice failed before any model answered),
+    /// for the on-device Apple Intelligence cleanup pass, and in events
+    /// written before the model was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
 }
@@ -189,6 +203,32 @@ pub struct EventReader {
     head: Vec<u8>,
     #[cfg(unix)]
     file_id: Option<(u64, u64)>,
+    last_stat: Option<EventFileStamp>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct EventFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+impl EventFileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(windows)]
+            created: metadata.creation_time(),
+            #[cfg(unix)]
+            file_id: (metadata.dev(), metadata.ino()),
+        }
+    }
 }
 
 const EVENT_RETENTION: usize = 1_024;
@@ -448,27 +488,54 @@ impl EventReader {
             head: Vec::new(),
             #[cfg(unix)]
             file_id: None,
+            last_stat: None,
         }
     }
 
     pub fn refresh(&mut self) -> io::Result<()> {
+        self.refresh_changed().map(|_| ())
+    }
+
+    /// Reads any newly appended or rotated events, reporting whether the
+    /// buffered event list or file state changed.
+    pub fn refresh_changed(&mut self) -> io::Result<bool> {
+        let stat = match fs::metadata(&self.path) {
+            Ok(metadata) => EventFileStamp::from_metadata(&metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let had_state =
+                    self.last_stat.is_some() || self.offset > 0 || !self.events.is_empty();
+                self.reset();
+                self.last_stat = None;
+                return Ok(had_state);
+            }
+            Err(error) => return Err(error),
+        };
+        if stat.len == self.offset && self.last_stat == Some(stat) {
+            return Ok(false);
+        }
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let had_state =
+                    self.last_stat.is_some() || self.offset > 0 || !self.events.is_empty();
                 self.reset();
-                return Ok(());
+                self.last_stat = None;
+                return Ok(had_state);
             }
             Err(error) => return Err(error),
         };
         let metadata = file.metadata()?;
+        let mut reset = false;
         if metadata.len() < self.offset {
             self.reset();
+            reset = true;
         }
         #[cfg(unix)]
         {
             let file_id = (metadata.dev(), metadata.ino());
             if self.file_id.is_some_and(|current| current != file_id) {
                 self.reset();
+                reset = true;
             }
             self.file_id = Some(file_id);
         }
@@ -476,12 +543,14 @@ impl EventReader {
         (&mut file).take(HEAD_BYTES as u64).read_to_end(&mut head)?;
         if !head.starts_with(&self.head) {
             self.reset();
+            reset = true;
         }
         self.head = head;
         file.seek(SeekFrom::Start(self.offset))?;
         // Read this snapshot only: a busy writer must not keep refresh chasing EOF.
         let mut appended = file.take(metadata.len() - self.offset);
         let mut buffer = [0; EVENT_READ_BUFFER_BYTES];
+        let mut read_any = false;
         loop {
             let count = match appended.read(&mut buffer) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -490,10 +559,12 @@ impl EventReader {
             if count == 0 {
                 break;
             }
+            read_any = true;
             self.offset += count as u64;
             self.read_records(&buffer[..count]);
         }
-        Ok(())
+        self.last_stat = Some(EventFileStamp::from_metadata(&metadata));
+        Ok(reset || read_any)
     }
 
     fn read_records(&mut self, bytes: &[u8]) {
@@ -539,6 +610,7 @@ impl EventReader {
 
     /// The foreground app from the latest context event, even one older
     /// than the retained events.
+    #[cfg(any(debug_assertions, test))]
     pub fn current_context(&self) -> Option<&Option<String>> {
         self.current_context.as_ref()
     }
@@ -653,6 +725,7 @@ mod tests {
             processing: Some(DictationProcessing {
                 profile: "slack".into(),
                 latency_ms: 321,
+                model: Some("anthropic/claude-haiku-4-5".into()),
                 fallback: Some("deadline exceeded".into()),
             }),
             reason: None,
@@ -667,11 +740,29 @@ mod tests {
                 processing: Some(DictationProcessing {
                     profile,
                     latency_ms: 321,
+                    model: Some(model),
                     fallback: Some(fallback),
                 }),
                 ..
-            } if profile == "slack" && fallback == "deadline exceeded"
+            } if profile == "slack"
+                && model == "anthropic/claude-haiku-4-5"
+                && fallback == "deadline exceeded"
         ));
+    }
+
+    /// Events and History entries written before the model was recorded still
+    /// decode, and name no model.
+    #[test]
+    fn dictation_processing_without_a_model_still_decodes() {
+        let decoded: DictationProcessing =
+            serde_json::from_str(r#"{"profile":"slack","latency_ms":321}"#).unwrap();
+
+        assert_eq!(decoded.model, None);
+        assert_eq!(decoded.fallback, None);
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap(),
+            r#"{"profile":"slack","latency_ms":321}"#
+        );
     }
 
     #[test]

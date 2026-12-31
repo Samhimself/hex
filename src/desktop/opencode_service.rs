@@ -5,9 +5,10 @@
 //! executable; when no service answers, OpenCode isn't running, and when
 //! one answers `/api/info` with 404 it predates the current OpenCode 2.
 //!
-//! On Windows, Labs › OpenCode in WSL also reads the default WSL
-//! distribution's registration when no Windows one answers; that service
-//! gets Hex's workspace as a Linux path.
+//! On Windows, with Labs › OpenCode in WSL on, a WSL service that answers
+//! is used ahead of a Windows one; the Windows registration is the fallback
+//! when WSL answers nothing, and a WSL service gets Hex's workspace as a
+//! Linux path.
 
 mod wsl;
 
@@ -42,6 +43,8 @@ pub(crate) struct Service {
     password: Option<String>,
     /// Set when the registration lives in WSL's filesystem (Windows).
     wsl: Option<WslHome>,
+    /// The running server's reported version, when confirmed.
+    version: Option<String>,
 }
 
 #[derive(Debug)]
@@ -69,8 +72,9 @@ impl Missing {
 }
 
 /// The running service, or why there is none. Reads only registration files
-/// and asks each registered service for `/api/info`. On Windows it also
-/// looks in WSL while Labs › OpenCode in WSL is on.
+/// and asks each registered service for `/api/info`. On Windows, with
+/// Labs › OpenCode in WSL on, a WSL service is preferred and the Windows
+/// registration is the fallback.
 pub(crate) fn find() -> Result<Service, Missing> {
     let found = match state_dir() {
         Some(state) => find_in(&state),
@@ -81,8 +85,10 @@ pub(crate) fn find() -> Result<Service, Missing> {
 
 /// [`find`] within the caller's own budget: every `/api/info` confirmation
 /// shares `deadline` (still capped by [`INFO_DEADLINE`]) and stops when
-/// `cancelled` is set, so a rewrite never waits past its deadline here. The
-/// WSL fallback gets only what the Windows search has left.
+/// `cancelled` is set, so a rewrite never waits past its deadline here. A
+/// WSL lookup gets what the Windows search has left; when Windows already
+/// confirmed a service it is capped at `WSL_LOOKUP_CAP`, so a cold WSL
+/// can't hold the request.
 pub(crate) fn find_cancellable(
     deadline: Duration,
     cancelled: &AtomicBool,
@@ -99,9 +105,11 @@ pub(crate) fn find_cancellable(
     )
 }
 
-/// The Windows result, or a WSL service when Labs › OpenCode in WSL is on
-/// and no Windows registration confirmed one. A confirmed service wins; with
-/// neither, "update OpenCode" is the more useful answer.
+/// A WSL service when Labs › OpenCode in WSL is on, else the Windows
+/// result. A WSL service that answers is used ahead of a Windows one; the
+/// Windows registration is the fallback when WSL answers nothing. When
+/// Windows already confirmed a service the WSL wait is capped, so a cold WSL
+/// can't hold a rewrite or Annotate's send for its whole deadline.
 fn with_wsl(
     found: Result<Service, Missing>,
     budget: Option<Duration>,
@@ -109,9 +117,8 @@ fn with_wsl(
 ) -> Result<Service, Missing> {
     #[cfg(target_os = "windows")]
     if crate::labs::opencode_in_wsl() {
-        if found.is_err() {
-            return prefer_wsl(found, wsl::discover(budget, cancelled));
-        }
+        let budget = wsl_budget(found.is_ok(), budget);
+        return prefer_wsl(found, wsl::discover(budget, cancelled));
     } else {
         wsl::clear_cache();
     }
@@ -119,16 +126,30 @@ fn with_wsl(
     found
 }
 
-/// Whether `found` or the WSL search names the service to use: a confirmed
-/// service wins, and with neither, "update OpenCode" is more useful than
-/// "isn't running".
+/// The wait a WSL lookup gets: the caller's own budget when Windows found
+/// nothing, else what is left of it capped at [`wsl::WSL_LOOKUP_CAP`], so a
+/// cold WSL can't hold a rewrite or Annotate's send past the cap.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn wsl_budget(windows_found: bool, budget: Option<Duration>) -> Option<Duration> {
+    if windows_found {
+        Some(budget.map_or(wsl::WSL_LOOKUP_CAP, |budget| {
+            budget.min(wsl::WSL_LOOKUP_CAP)
+        }))
+    } else {
+        budget
+    }
+}
+
+/// Whether `found` or the WSL search names the service to use: a WSL
+/// service that answers wins, else a Windows one; with neither, "update
+/// OpenCode" is more useful than "isn't running".
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn prefer_wsl(
     found: Result<Service, Missing>,
     wsl: Result<Service, Missing>,
 ) -> Result<Service, Missing> {
     match (found, wsl) {
-        (Ok(service), _) | (_, Ok(service)) => Ok(service),
+        (_, Ok(service)) | (Ok(service), _) => Ok(service),
         (Err(Missing::Outdated), _) | (_, Err(Missing::Outdated)) => Err(Missing::Outdated),
         (Err(Missing::NotRunning), Err(Missing::NotRunning)) => Err(Missing::NotRunning),
     }
@@ -269,13 +290,14 @@ fn confirm(
     cancelled: &AtomicBool,
     wsl: Option<&WslHome>,
 ) -> Result<Service, Missing> {
-    let service = Service {
+    let mut service = Service {
         address: loopback_address(&registration.url).ok_or(Missing::NotRunning)?,
         password: registration
             .password
             .clone()
             .filter(|password| !password.is_empty()),
         wsl: wsl.cloned(),
+        version: None,
     };
     #[derive(Deserialize)]
     struct Info {
@@ -296,13 +318,16 @@ fn confirm(
         return Err(Missing::NotRunning);
     }
     let info: Info = serde_json::from_slice(&response.body).map_err(|_| Missing::NotRunning)?;
-    (info.pid == registration.pid
-        && registration
+    if info.pid != registration.pid
+        || registration
             .version
             .as_ref()
-            .is_none_or(|version| *version == info.version))
-    .then_some(service)
-    .ok_or(Missing::NotRunning)
+            .is_some_and(|version| *version != info.version)
+    {
+        return Err(Missing::NotRunning);
+    }
+    service.version = Some(info.version);
+    Ok(service)
 }
 
 /// A registered `http://` URL's loopback socket; an unspecified address
@@ -354,6 +379,15 @@ impl Service {
         }
     }
 
+    /// The version the confirmed service reported on `/api/info`.
+    pub(crate) fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub(crate) fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
     /// One request. `directory` scopes it to an OpenCode workspace (created
     /// when first used). HTTP error statuses return normally; transport
     /// failures, cancellation and the deadline are errors. A scoped request
@@ -366,6 +400,31 @@ impl Service {
         body: Option<&[u8]>,
         directory: Option<&Path>,
         deadline: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Response> {
+        self.request_scoped(method, path, body, directory, Some(deadline), cancelled)
+    }
+
+    /// One request with no overall deadline. Connecting still uses
+    /// [`CONNECT_DEADLINE`] and cancellation is checked while waiting.
+    pub(crate) fn request_unbounded(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        directory: Option<&Path>,
+        cancelled: &AtomicBool,
+    ) -> Result<Response> {
+        self.request_scoped(method, path, body, directory, None, cancelled)
+    }
+
+    fn request_scoped(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        directory: Option<&Path>,
+        deadline: Option<Duration>,
         cancelled: &AtomicBool,
     ) -> Result<Response> {
         let scoped = directory.is_some();
@@ -388,16 +447,19 @@ impl Service {
         path: &str,
         body: Option<&[u8]>,
         directory: Option<&Path>,
-        deadline: Duration,
+        deadline: Option<Duration>,
         cancelled: &AtomicBool,
     ) -> Result<Response> {
         let started = Instant::now();
-        let remaining = || deadline.saturating_sub(started.elapsed());
-        let check = |remaining: Duration| -> Result<()> {
+        let remaining = || deadline.map(|deadline| deadline.saturating_sub(started.elapsed()));
+        let check = |remaining: Option<Duration>| -> Result<()> {
             if cancelled.load(Ordering::Acquire) {
                 return Err(eyre!("OpenCode {path} was cancelled"));
             }
-            if remaining.is_zero() {
+            if let Some(remaining) = remaining
+                && remaining.is_zero()
+                && let Some(deadline) = deadline
+            {
                 return Err(eyre!(
                     "OpenCode {path} exceeded {} seconds",
                     deadline.as_secs()
@@ -434,9 +496,10 @@ impl Service {
             head.push_str("Content-Length: 0\r\n");
         }
         head.push_str("\r\n");
-        let mut stream =
-            TcpStream::connect_timeout(&self.address, remaining().min(CONNECT_DEADLINE))
-                .map_err(|_| eyre!(NOT_RUNNING))?;
+        let connect_timeout =
+            remaining().map_or(CONNECT_DEADLINE, |left| left.min(CONNECT_DEADLINE));
+        let mut stream = TcpStream::connect_timeout(&self.address, connect_timeout)
+            .map_err(|_| eyre!(NOT_RUNNING))?;
         // Non-blocking, so a service that stops reading or answering can't hold
         // the request past cancellation or the deadline. Returning drops the
         // stream, which closes the socket and discards anything unsent.
@@ -449,7 +512,8 @@ impl Service {
                 check(left)?;
                 match op(&mut stream) {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        if wait(&stream, interest, left.min(WAIT_SLICE))
+                        let slice = left.map_or(WAIT_SLICE, |left| left.min(WAIT_SLICE));
+                        if wait(&stream, interest, slice)
                             .wrap_err_with(|| format!("could not reach OpenCode {path}"))?
                         {
                             return Ok(Err(io::Error::new(
@@ -782,6 +846,7 @@ pub(crate) mod tests {
             address: loopback_address(url).unwrap(),
             password: Some("fixture-password".into()),
             wsl: None,
+            version: Some("2.0.0".into()),
         }
     }
 
@@ -990,13 +1055,13 @@ pub(crate) mod tests {
     fn a_wsl_service_maps_a_capture_folder_into_its_distribution() {
         let root = state_root("wsl-directory");
         let service = Service {
-            wsl: Some(WslHome::for_test(root.join("home"), "/home/dax")),
+            wsl: Some(WslHome::for_test(root.join("home"), "/home/user")),
             ..fixture("http://127.0.0.1:1/")
         };
         assert!(service.is_wsl());
         assert_eq!(
-            service.wsl_directory(Path::new(r"C:\Users\dax\captures\a.scrawl")),
-            Some("/mnt/c/Users/dax/captures/a.scrawl".into())
+            service.wsl_directory(Path::new(r"C:\Users\user\captures\a.scrawl")),
+            Some("/mnt/c/Users/user/captures/a.scrawl".into())
         );
         assert_eq!(service.wsl_directory(Path::new(r"\\server\share\a")), None);
         let windows = fixture("http://127.0.0.1:1/");
@@ -1010,7 +1075,7 @@ pub(crate) mod tests {
         let root = state_root("wsl-workspace");
         let (url, server) = serve(vec![("GET /api/model".into(), 200, "{}".into())]);
         let service = Service {
-            wsl: Some(WslHome::for_test(root.join("home"), "/home/dax")),
+            wsl: Some(WslHome::for_test(root.join("home"), "/home/user")),
             ..fixture(&url)
         };
         let windows = root.join("windows");
@@ -1025,7 +1090,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let (headers, _) = server.join().unwrap().remove(0);
-        let linux = "/home/dax/.local/share/hex/opencode";
+        let linux = "/home/user/.local/share/hex/opencode";
         assert!(headers.contains(&format!(
             "x-opencode-directory: {}\r\n",
             encode_uri_component(linux)
@@ -1043,7 +1108,7 @@ pub(crate) mod tests {
         let url = format!("http://{}/", closed.local_addr().unwrap());
         drop(closed);
         let service = Service {
-            wsl: Some(WslHome::for_test(root.join("home"), "/home/dax")),
+            wsl: Some(WslHome::for_test(root.join("home"), "/home/user")),
             ..fixture(&url)
         };
         let windows = root.join("windows");
@@ -1077,7 +1142,7 @@ pub(crate) mod tests {
             ("GET /api/model".into(), 404, "{}".into()),
         ]);
         let service = Service {
-            wsl: Some(WslHome::for_test(root.join("home"), "/home/dax")),
+            wsl: Some(WslHome::for_test(root.join("home"), "/home/user")),
             ..fixture(&url)
         };
         let windows = root.join("windows");
@@ -1105,25 +1170,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_wsl_service_is_a_fallback_only_without_a_windows_one() {
+    fn a_wsl_service_wins_with_the_lab_on_and_the_windows_one_is_the_fallback() {
         let service = fixture("http://127.0.0.1:1/");
         let wsl = || Service {
             wsl: Some(WslHome::for_test(
-                PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dax"),
-                "/home/dax",
+                PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user"),
+                "/home/user",
             )),
             ..service.clone()
         };
         assert_ne!(wsl(), service, "a WSL service is not the Windows one");
         assert_eq!(
             prefer_wsl(Ok(service.clone()), Ok(wsl())),
+            Ok(wsl()),
+            "a WSL service that answers wins over a Windows one"
+        );
+        assert_eq!(
+            prefer_wsl(Ok(service.clone()), Err(Missing::NotRunning)),
             Ok(service.clone()),
-            "a Windows service wins"
+            "the Windows service is used when WSL answers nothing"
+        );
+        assert_eq!(
+            prefer_wsl(Ok(service.clone()), Err(Missing::Outdated)),
+            Ok(service.clone()),
+            "a working Windows service is used over a WSL update notice"
         );
         assert_eq!(
             prefer_wsl(Err(Missing::NotRunning), Ok(wsl())),
             Ok(wsl()),
-            "with no Windows service, the WSL one is used"
+            "a WSL service is used when Windows has nothing"
         );
         assert_eq!(
             prefer_wsl(Err(Missing::Outdated), Ok(wsl())),
@@ -1143,6 +1218,35 @@ pub(crate) mod tests {
         assert_eq!(
             prefer_wsl(Err(Missing::NotRunning), Err(Missing::NotRunning)),
             Err(Missing::NotRunning)
+        );
+    }
+
+    #[test]
+    fn a_wsl_lookup_is_capped_only_when_windows_already_answered() {
+        assert_eq!(
+            wsl_budget(true, None),
+            Some(wsl::WSL_LOOKUP_CAP),
+            "a Windows service leaves the WSL wait at the cap"
+        );
+        assert_eq!(
+            wsl_budget(true, Some(Duration::from_secs(10))),
+            Some(wsl::WSL_LOOKUP_CAP),
+            "a longer caller budget is still capped"
+        );
+        assert_eq!(
+            wsl_budget(true, Some(Duration::from_secs(1))),
+            Some(Duration::from_secs(1)),
+            "a shorter caller budget wins"
+        );
+        assert_eq!(
+            wsl_budget(false, None),
+            None,
+            "with no Windows service the caller's own budget applies"
+        );
+        assert_eq!(
+            wsl_budget(false, Some(Duration::from_secs(10))),
+            Some(Duration::from_secs(10)),
+            "with no Windows service the caller's deadline stands"
         );
     }
 

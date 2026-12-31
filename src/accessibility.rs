@@ -5,6 +5,13 @@ use std::time::{Duration, Instant};
 
 use crate::dictation::caret_text::{Keep, bounded_units};
 
+mod live;
+#[cfg(hex_capture)]
+pub(crate) mod paste_target;
+pub(crate) mod probe;
+pub(crate) mod tree;
+pub(crate) mod watch;
+
 type CfTypeRef = *const c_void;
 type CfStringRef = *const c_void;
 type AxUiElementRef = *const c_void;
@@ -88,7 +95,105 @@ pub fn focused_window_title(pid: i32) -> Option<String> {
     copy_string(&window, c"AXTitle").filter(|title| !title.is_empty())
 }
 
-/// How much of a focused window Labs › Screen vocabulary reads: elements
+/// Sanitized document or file basenames attached to another process's focused
+/// element or window (`AXFilename`, `AXDocument`), with directory components
+/// stripped immediately so local folder paths never leave this reader.
+pub fn focused_document_names(pid: i32) -> Vec<String> {
+    let Some(application) = foreign_application(pid) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for attribute in [c"AXFocusedUIElement", c"AXFocusedWindow", c"AXMainWindow"] {
+        let Some(element) = copy_element(&application, attribute) else {
+            continue;
+        };
+        if is_secure_text_field(&element) {
+            continue;
+        }
+        for field in [c"AXFilename", c"AXDocument"] {
+            if let Some(raw) = copy_url(&element, field)
+                && let Some(base) = crate::dictation::screen_vocabulary::document_basename(&raw)
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&base))
+            {
+                names.push(base);
+            }
+        }
+    }
+    names
+}
+
+/// Identity only at capture, never the window's title or selection: a
+/// capture with two paste commands must not put its summary in a different
+/// field of the same app, even when that field changed without any user
+/// input. The one content read is [`Self::field_text`], for Labs › Learn
+/// from corrections, from exactly the field this identity names.
+#[cfg(hex_capture)]
+pub(crate) struct PasteFocus {
+    application: CfObject,
+    window: CfObject,
+    field: CfObject,
+}
+
+// SAFETY: these three immutable Core Foundation references are owned by
+// one target token. Moving it transfers ownership to the output worker;
+// no AppKit object or thread-affine UI state is used, and it isn't Sync.
+#[cfg(hex_capture)]
+unsafe impl Send for PasteFocus {}
+
+/// Longest field text Labs › Learn from corrections reads, in UTF-16 units.
+/// A longer field is a document, not a correction, so it is skipped rather
+/// than truncated.
+#[cfg(hex_capture)]
+const MAX_FIELD_CHARS: usize = 20_000;
+
+#[cfg(hex_capture)]
+impl PasteFocus {
+    pub(crate) fn capture(pid: i32) -> Option<Self> {
+        let application = foreign_application(pid)?;
+        Some(Self {
+            window: copy_element(&application, c"AXFocusedWindow")?,
+            field: copy_element(&application, c"AXFocusedUIElement")?,
+            application,
+        })
+    }
+
+    pub(crate) fn unchanged(&self) -> bool {
+        [
+            (c"AXFocusedWindow", &self.window),
+            (c"AXFocusedUIElement", &self.field),
+        ]
+        .into_iter()
+        .all(|(attribute, before)| {
+            copy_element(&self.application, attribute).is_some_and(|now| {
+                // SAFETY: both references are retained AXUIElements.
+                unsafe { CFEqual(now.0, before.0) != 0 }
+            })
+        })
+    }
+
+    /// The field's whole text, for Labs › Learn from corrections. `None` for
+    /// a password (the `AXSecureTextField` role or subrole is checked before
+    /// the value is read), a value that isn't a string, or a field longer
+    /// than [`MAX_FIELD_CHARS`]. A field whose app names its character count
+    /// is measured before its value is asked for, so a document is never
+    /// materialized just to be dropped; a long value is skipped, never
+    /// truncated.
+    pub(crate) fn field_text(&self) -> Option<String> {
+        if is_secure_text_field(&self.field) {
+            return None;
+        }
+        if copy_number(&self.field, c"AXNumberOfCharacters")
+            .is_some_and(|characters| characters > MAX_FIELD_CHARS as i64)
+        {
+            return None;
+        }
+        copy_string_capped(&self.field, c"AXValue", MAX_FIELD_CHARS)
+    }
+}
+
+/// How much of a focused window Labs › Words on screen reads: elements
 /// walked, depth below the window, bytes collected, characters per value,
 /// and wall-clock time.
 const MAX_TEXT_NODES: usize = 1_500;
@@ -108,10 +213,26 @@ const TEXT_DEADLINE: Duration = Duration::from_millis(150);
 /// text.
 pub fn focused_window_text(pid: i32) -> Option<String> {
     let application = foreign_application(pid)?;
-    let window = copy_element(&application, c"AXFocusedWindow")?;
+    let focused = copy_element(&application, c"AXFocusedUIElement");
+    let window = copy_element(&application, c"AXFocusedWindow")
+        .or_else(|| copy_element(&application, c"AXMainWindow"));
+    let mut queue = VecDeque::new();
+    if let Some(ref field) = focused {
+        queue.push_back((CfObject(unsafe { CFRetain(field.0) }), 0_usize));
+    }
+    if let Some(window) = window {
+        let same_as_focused = focused
+            .as_ref()
+            .is_some_and(|field| unsafe { CFEqual(field.0, window.0) } != 0);
+        if !same_as_focused {
+            queue.push_back((window, 0_usize));
+        }
+    }
+    if queue.is_empty() {
+        return None;
+    }
     let started = Instant::now();
     let mut text = String::new();
-    let mut queue = VecDeque::from([(window, 0_usize)]);
     let mut visited = 0_usize;
     while let Some((element, depth)) = queue.pop_front() {
         if visited >= MAX_TEXT_NODES
@@ -147,7 +268,12 @@ pub fn focused_window_text(pid: i32) -> Option<String> {
         }
         let room = MAX_TEXT_NODES - visited - queue.len();
         for child in copy_elements_up_to(&element, c"AXChildren", room) {
-            queue.push_back((child, depth + 1));
+            let already_seeded = focused
+                .as_ref()
+                .is_some_and(|field| unsafe { CFEqual(field.0, child.0) } != 0);
+            if !already_seeded {
+                queue.push_back((child, depth + 1));
+            }
         }
     }
     (!text.trim().is_empty()).then_some(text)
@@ -358,6 +484,32 @@ pub fn browser_pages(pid: i32) -> crate::dictation::browser_page::BrowserPages {
     pages
 }
 
+/// The likeliest page URL a browser process shows, read in-process (`AXURL`) without
+/// AppleScript or its Automation prompt (#831). The focused page first, else the main window's.
+pub fn browser_url(pid: i32) -> Option<String> {
+    browser_pages(pid).urls.into_iter().next()
+}
+
+/// Every page a browser and its installed web apps show (`browser_pages`
+/// of each), the browser's own first. An installed app such as Google Meet
+/// can show its window from its own process (#3417).
+pub fn browser_and_web_app_pages(
+    pid: i32,
+    browser_bundle_id: &str,
+) -> crate::dictation::browser_page::BrowserPages {
+    let mut pages = browser_pages(pid);
+    for web_app in crate::microphone_activity::web_app_pids(browser_bundle_id) {
+        let app_pages = browser_pages(web_app);
+        for url in app_pages.urls {
+            pages.push_url(Some(url));
+        }
+        for title in app_pages.titles {
+            pages.push_title(Some(title));
+        }
+    }
+    pages
+}
+
 /// Asks a Chromium browser for its web accessibility tree, once per
 /// process. Other apps ignore the attribute.
 fn request_web_accessibility(pid: i32, application: &CfObject) {
@@ -459,34 +611,32 @@ pub fn char_before_caret(pid: i32) -> Option<char> {
     })
 }
 
-/// The focused editable text element a typed-text cleanup may operate on.
-/// Secure fields and elements that expose neither a text value nor a
-/// selection range are refused before Hex sends Select All or Copy.
-pub struct FocusedTextElement(CfObject);
+/// An editable text target captured for the typed-text shortcut.
+pub(crate) struct FocusedTextElement(CfObject);
 
 impl FocusedTextElement {
-    /// Whether this exact element is still focused in the same application.
-    pub fn is_still_focused(&self, pid: i32) -> bool {
+    pub(crate) fn is_still_focused(&self, pid: i32) -> bool {
         let Some(application) = foreign_application(pid) else {
             return false;
         };
-        let Some(current) = copy_element(&application, c"AXFocusedUIElement") else {
-            return false;
-        };
-        unsafe { CFEqual(self.0.0, current.0) != 0 }
+        copy_element(&application, c"AXFocusedUIElement")
+            .is_some_and(|current| unsafe { CFEqual(self.0.0, current.0) != 0 })
+    }
+
+    pub(crate) fn has_selection(&self) -> Option<bool> {
+        copy_range(&self.0, c"AXSelectedTextRange").map(|range| range.length > 0)
     }
 }
 
-pub fn focused_text_element(pid: i32) -> Option<FocusedTextElement> {
+pub(crate) fn focused_text_element(pid: i32) -> Option<FocusedTextElement> {
     let application = foreign_application(pid)?;
     let focused = copy_element(&application, c"AXFocusedUIElement")?;
-    if is_secure_text_field(&focused)
-        || copy_range(&focused, c"AXSelectedTextRange").is_none()
-        || copy_attribute(&focused, c"AXValue").is_none()
-    {
+    if is_secure_text_field(&focused) || copy_attribute(&focused, c"AXValue").is_none() {
         return None;
     }
-    Some(FocusedTextElement(focused))
+    let focused = FocusedTextElement(focused);
+    focused.has_selection()?;
+    Some(focused)
 }
 
 fn copy_range(element: &CfObject, name: &CStr) -> Option<CfRange> {
@@ -674,6 +824,7 @@ mod tests {
     #[test]
     fn a_missing_attribute_is_none() {
         assert_eq!(focused_window_title(i32::MAX), None);
+        assert!(focused_document_names(i32::MAX).is_empty());
         assert_eq!(focused_window_text(i32::MAX), None);
         assert_eq!(focused_web_url(i32::MAX), None);
         assert_eq!(char_before_caret(i32::MAX), None);
@@ -688,6 +839,7 @@ mod tests {
         let own_pid = std::process::id() as i32;
         assert!(foreign_application(own_pid).is_none());
         assert_eq!(focused_window_title(own_pid), None);
+        assert!(focused_document_names(own_pid).is_empty());
         assert_eq!(focused_window_text(own_pid), None);
         assert_eq!(focused_web_url(own_pid), None);
         assert_eq!(char_before_caret(own_pid), None);

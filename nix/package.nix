@@ -20,7 +20,6 @@
   fontconfig,
   freetype,
   curl,
-  util-linux,
   wl-clipboard,
   wtype,
   makeWrapper,
@@ -50,6 +49,14 @@ let
       wayland
       libxkbcommon
       fontconfig
+      # The X11 window and its XWayland overlay dlopen their libraries, so no
+      # DT_NEEDED entry finds them: x11rb's `dl-libxcb` loads libxcb.so.1, and
+      # winit's X11 backend loads libX11.so.6, libXcursor.so.1, libXi.so.6 and
+      # libX11-xcb.so.1 (in libx11), plus libxkbcommon-x11 (in libxkbcommon).
+      libxcb
+      libx11
+      libxcursor
+      libxi
       # Linux Annotate dlopens libpipewire-0.3, libva and libva-drm. libva finds VA-API
       # drivers through its built-in /run/opengl-driver path or LIBVA_DRIVERS_PATH.
       pipewire
@@ -79,14 +86,19 @@ let
       hash = "sha256-MJJiug3LfbKsuHcL2+LJk95+j5kk/MWzb5ihdBlHLmE=";
     };
     "rune-0.0.1" = {
-      rev = "958743308f36fdf1c568c513badc96ddb0c7f040";
-      hash = "sha256-zieqE4rAdxuWA+0dVi4P7CG9A09PYJP0NtXCCBnIwEA=";
+      rev = "e63ebe867d439027cacc81372c9931802c8ef512";
+      hash = "sha256-FYfNc7B1JPNjSvM4Ars/Hkoz1ysXtpIydR6kRg/oCEE=";
     };
-    "transcribe-cpp-sys-0.4.1" = {
-      rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a";
-      hash = "sha256-1VztJ0VhPTjAuk4J0NT9KapDOqplegpHOqHsTpfHXWc=";
+    "transcribe-cpp-sys-0.6.0" = {
+      rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e";
+      hash = "sha256-BSVlIvzY3bTPEZNY4VOZHfoWrwkWM644ls/diJ+9VCo=";
     };
   };
+  # The vendor tree names every Git crate `<name>-<version>`, so the rune
+  # package's directory follows its key in the table above.
+  runeVendor = builtins.head (
+    builtins.filter (name: lib.hasPrefix "rune-" name) (builtins.attrNames cargoGitDependencies)
+  );
 in
 rustPlatform.buildRustPackage (finalAttrs: {
   pname = "hex";
@@ -106,9 +118,24 @@ rustPlatform.buildRustPackage (finalAttrs: {
       ../resources
       ../assets
       ../packaging
+      # The skills Hex embeds: hex-annotate, which the CLI reads into its
+      # instructions, and the general hex skill (skills/hex/SKILL.md), which
+      # src/agent_install.rs installs.
+      ../skills
+      # The iOS cleaner's instructions and Core ML loader, compared by tests.
+      ../ios/HEXMobile/TranscriptCleanup.swift
+      ../ios/HEXMobile/CleanupV3/CleanupV3Engine.swift
       # The Labs registry's published copy: a Rust test compares it to the registry.
       ../site/src/labs.json
+      # The site's copy of skills/hex/SKILL.md, compared by a Rust test.
+      ../site/public/skill.md
+      # Third-party model and component notices: verified by Rust tests and shipped with the package.
+      ../THIRD_PARTY_NOTICES.md
       ../macos/HexMicrophoneDriver/Info.plist
+      # The updater's and driver install's code-signature requirements, read at
+      # compile time by src/updater/macos.rs and src/audio/hex_microphone.rs.
+      ../app/driver-requirement.txt
+      ../app/update-requirement.txt
       # Built in: a 2.3.1 install moves itself into this installer's layout.
       ../.github/release/install-linux.sh
     ];
@@ -181,7 +208,32 @@ rustPlatform.buildRustPackage (finalAttrs: {
           else
             lib.replaceStrings (map (fragment: fragment.from) fragments) (map (
               fragment: fragment.to
-            ) fragments) old.buildCommand;
+            ) fragments) old.buildCommand
+            + "\n"
+            + ''
+              # Rune's `crates/rune-text` loads its default fonts from
+              # `crates/rune/assets` through a path relative to Rune's
+              # workspace root (`../../../rune/assets/…`). A vendored crate
+              # sits in `git/` beside the rune package, not inside that
+              # workspace, so point that path at the rune package's own
+              # assets. Drop this once Rune moves the fonts into rune-text.
+              mkdir -p $out/git
+              rune_vendor=${runeVendor}
+              if [ ! -d "$out/git/$rune_vendor/assets" ]; then
+                echo "nix/package.nix: $out/git/$rune_vendor/assets is missing; rune-text's font include needs it" >&2
+                exit 1
+              fi
+              ln -sfn "$rune_vendor" $out/git/rune
+              # Rune's `crates/rune-paint/build.rs` parses shader constants from
+              # `../rune-render/src/shaders/*.wgsl`. Point `git/rune-render` at
+              # the vendored `rune-render-*` package beside it.
+              rune_render_vendor=$(basename "$(ls -d "$out/git"/rune-render-* | head -n 1)")
+              if [ ! -d "$out/git/$rune_render_vendor/src/shaders" ]; then
+                echo "nix/package.nix: $out/git/$rune_render_vendor/src/shaders is missing; rune-paint's build.rs needs it" >&2
+                exit 1
+              fi
+              ln -sfn "$rune_render_vendor" $out/git/rune-render
+            '';
       });
 
   nativeBuildInputs = [
@@ -210,24 +262,17 @@ rustPlatform.buildRustPackage (finalAttrs: {
     libxi
   ];
 
-  # OpenCode HTTP requests run through curl, including in the tests; the
-  # 2.3.1 adoption test runs the Linux installer, which needs flock.
-  nativeCheckInputs = [
-    curl
-    util-linux
-  ];
-
   dontUseCmakeConfigure = true;
   env = buildEnv;
-  # Desktop and installed-model tests are #[ignore]; run the remaining suite.
-  doCheck = true;
-  preCheck = ''
-    export HOME="$TMPDIR/hex-test-home"
-    mkdir -p "$HOME"
-  '';
+  # Skip the 4,000+ single-threaded `cargo test` run inside the Nix sandbox
+  # (~19 min on CI and on every `nix profile upgrade hex`): `check-linux / test`
+  # runs the full isolated suite in parallel via nextest on the same commit, and
+  # `nix/checks.nix` (`checks.package`) smoke-tests the wrapped binary here.
+  doCheck = false;
 
   postInstall = ''
     install -Dm644 ${../packaging/anomaly.hex.desktop} $out/share/applications/anomaly.hex.desktop
+    install -Dm644 ${../THIRD_PARTY_NOTICES.md} $out/share/licenses/hex/THIRD_PARTY_NOTICES.md
     mkdir -p $out/share/icons
     cp -R ${../packaging/linux/icons/hicolor} $out/share/icons/hicolor
     substituteInPlace $out/share/applications/anomaly.hex.desktop \
